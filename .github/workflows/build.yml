@@ -1,0 +1,70 @@
+name: 自动打包 IPA
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: 编译并生成 IPA
+    runs-on: macos-15
+    timeout-minutes: 40
+
+    steps:
+      - name: 1. 取出代码
+        uses: actions/checkout@v4
+
+      - name: 2. 显示 Xcode 版本
+        run: xcodebuild -version
+
+      - name: 3. 安装 XcodeGen
+        run: brew install xcodegen
+
+      - name: 4. 生成 Xcode 工程
+        run: xcodegen generate
+
+      - name: 5. 编译 App（不签名）
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project QuShuiYin.xcodeproj \
+            -scheme QuShuiYin \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: 6. 打包成 ipa
+        run: |
+          APP_PATH="build/Build/Products/Release-iphoneos/QuShuiYin.app"
+          ls -la "$APP_PATH"
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+          zip -qry QuShuiYin.ipa Payload
+          rm -rf Payload
+          ls -lh QuShuiYin.ipa
+
+      - name: 7. 上传到 Release（可直接下载）
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.${{ github.run_number }}
+          name: 一键去水印 v1.0.${{ github.run_number }}
+          body: |
+            一键去水印 · 自动编译版本
+            安装方式：用 Sideloadly / AltStore / ESign 自签安装。
+          files: QuShuiYin.ipa
+
+      - name: 8. 同时保存为工作流产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: QuShuiYin-ipa
+          path: QuShuiYin.ipa
+          retention-days: 30
