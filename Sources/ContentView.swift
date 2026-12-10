@@ -42,6 +42,17 @@ struct ContentView: View {
                 }
             }
         }
+        .onAppear {
+            vm.preparePermission()
+        }
+        .alert(isPresented: $vm.showPermissionAlert) {
+            Alert(
+                title: Text("需要相册权限"),
+                message: Text("去设置里把「照片」权限打开，才能保存到相册"),
+                primaryButton: .default(Text("去设置")) { vm.openSettings() },
+                secondaryButton: .cancel(Text("知道了"))
+            )
+        }
     }
 }
 
@@ -125,7 +136,7 @@ struct InputCard: View {
 
             ZStack(alignment: .topLeading) {
                 if vm.linkText.isEmpty {
-                    Text("把抖音 / TikTok / 小红书的分享链接粘到这里…")
+                    Text("把链接粘到这里，什么网站都行…")
                         .font(.system(size: 14))
                         .foregroundColor(.white.opacity(0.32))
                         .padding(.horizontal, 13)
@@ -241,7 +252,7 @@ struct ResultCard: View {
                     .foregroundColor(.white.opacity(0.5))
             }
 
-            if let first = vm.items.first, first.isVideo, vm.items.count == 1 {
+            if let first = vm.items.first, first.isVideo, vm.items.count == 1, first.headers.isEmpty {
                 VideoPlayer(player: AVPlayer(url: first.url))
                     .frame(height: 250)
                     .clipShape(RoundedRectangle(cornerRadius: 16))
@@ -274,35 +285,48 @@ struct ResultCard: View {
                 }
             }
 
-            HStack(spacing: 10) {
-                Button(action: { vm.saveAll() }) {
-                    HStack(spacing: 6) {
+            // 真的按得动的保存按钮：按下立刻变「保存中」并禁用，避免以为没反应
+            Button(action: { vm.saveAll() }) {
+                HStack(spacing: 8) {
+                    if vm.isSaving {
+                        ProgressView()
+                            .progressViewStyle(CircularProgressViewStyle(tint: .white))
+                        Text(vm.saveProgress.isEmpty ? "保存中…" : vm.saveProgress)
+                            .font(.system(size: 15, weight: .bold))
+                    } else {
                         Image(systemName: "square.and.arrow.down.fill")
                             .font(.system(size: 13, weight: .bold))
-                        Text("保存到相册")
+                        Text(vm.savedCount > 0 ? "再保存一次" : "保存到相册")
                             .font(.system(size: 15, weight: .bold))
                     }
-                    .foregroundColor(.white)
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 46)
-                    .background(RoundedRectangle(cornerRadius: 14).fill(Color(red: 0.20, green: 0.62, blue: 0.45)))
                 }
-                .buttonStyle(PlainButtonStyle())
-
-                Button(action: { vm.copyLinks() }) {
-                    HStack(spacing: 6) {
-                        Image(systemName: "link")
-                            .font(.system(size: 13, weight: .bold))
-                        Text("复制直链")
-                            .font(.system(size: 15, weight: .bold))
-                    }
-                    .foregroundColor(.white)
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 46)
-                    .background(RoundedRectangle(cornerRadius: 14).fill(Color.white.opacity(0.14)))
-                }
-                .buttonStyle(PlainButtonStyle())
+                .foregroundColor(.white)
+                .frame(maxWidth: .infinity)
+                .frame(height: 48)
+                .background(
+                    RoundedRectangle(cornerRadius: 14)
+                        .fill(vm.isSaving
+                              ? Color(red: 0.16, green: 0.45, blue: 0.36)
+                              : Color(red: 0.20, green: 0.62, blue: 0.45))
+                )
             }
+            .buttonStyle(PlainButtonStyle())
+            .disabled(vm.isSaving)
+            .simultaneousGesture(TapGesture().onEnded { vm.haptic() })
+
+            Button(action: { vm.copyLinks() }) {
+                HStack(spacing: 6) {
+                    Image(systemName: "link")
+                        .font(.system(size: 13, weight: .bold))
+                    Text("复制直链")
+                        .font(.system(size: 15, weight: .bold))
+                }
+                .foregroundColor(.white)
+                .frame(maxWidth: .infinity)
+                .frame(height: 46)
+                .background(RoundedRectangle(cornerRadius: 14).fill(Color.white.opacity(0.14)))
+            }
+            .buttonStyle(PlainButtonStyle())
         }
         .padding(16)
         .background(RoundedRectangle(cornerRadius: 22).fill(Color.white.opacity(0.07)))
@@ -314,10 +338,11 @@ struct ResultCard: View {
 
 struct TipCard: View {
     private let rows: [(String, String)] = [
-        ("checkmark.seal.fill", "支持 抖音 / TikTok / 小红书 的分享链接"),
-        ("checkmark.seal.fill", "图片帖、图集也能一次全部提取"),
-        ("checkmark.seal.fill", "视频直链（.mp4）可以直接粘贴"),
-        ("info.circle.fill", "只用于保存你自己有权限保存的内容")
+        ("checkmark.seal.fill", "什么链接都能试：抖音、快手、TikTok、小红书、B站、微博，其他网站也能抓"),
+        ("checkmark.seal.fill", "视频直链（.mp4）、图片直链可以直接粘"),
+        ("checkmark.seal.fill", "图片帖、图集能一次全部提取"),
+        ("info.circle.fill", "第一次点保存要在弹窗里点「允许访问相册」"),
+        ("info.circle.fill", "只保存你自己有权限保存的内容")
     ]
 
     var body: some View {
@@ -369,7 +394,22 @@ final class ExtractViewModel: ObservableObject {
     @Published var items: [MediaItem] = []
     @Published var toast: String = ""
 
+    @Published var isSaving: Bool = false
+    @Published var saveProgress: String = ""
+    @Published var savedCount: Int = 0
+    @Published var showPermissionAlert: Bool = false
+
     private var toastTask: Task<Void, Never>? = nil
+
+    // 一进 App 就先问相册权限，这样点保存不会「第一下没反应」
+    func preparePermission() {
+        Task {
+            let status = PHPhotoLibrary.authorizationStatus(for: .addOnly)
+            if status == .notDetermined {
+                _ = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+            }
+        }
+    }
 
     func pasteFromClipboard() {
         if let s = UIPasteboard.general.string, !s.isEmpty {
@@ -377,6 +417,11 @@ final class ExtractViewModel: ObservableObject {
         } else {
             showToast("剪贴板里没有文字")
         }
+    }
+
+    func haptic() {
+        let gen = UIImpactFeedbackGenerator(style: .medium)
+        gen.impactOccurred()
     }
 
     func run() {
@@ -388,6 +433,7 @@ final class ExtractViewModel: ObservableObject {
         isLoading = true
         errorMessage = nil
         items = []
+        savedCount = 0
 
         Task {
             do {
@@ -409,32 +455,58 @@ final class ExtractViewModel: ObservableObject {
         }
     }
 
+    func openSettings() {
+        if let url = URL(string: UIApplication.openSettingsURLString) {
+            UIApplication.shared.open(url)
+        }
+    }
+
     func saveAll() {
+        guard !isSaving else { return }
         let list = items
         guard !list.isEmpty else { return }
+
+        isSaving = true
+        saveProgress = "准备中…"
+        haptic()
         Task {
-            let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+            var status = PHPhotoLibrary.authorizationStatus(for: .addOnly)
+            if status == .notDetermined {
+                status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+            }
             guard status == .authorized || status == .limited else {
-                self.showToast("没有相册权限，请到 设置 → 一键去水印 里打开")
+                self.isSaving = false
+                self.saveProgress = ""
+                self.showPermissionAlert = true
                 return
             }
+
             var ok = 0
-            for item in list {
+            for (index, item) in list.enumerated() {
+                self.saveProgress = "保存中 \(index + 1)/\(list.count)"
                 if await self.save(item) { ok += 1 }
             }
+            self.isSaving = false
+            self.saveProgress = ""
+            self.savedCount = ok
+
             if ok == list.count {
                 self.showToast("已全部保存到相册 ✅")
             } else if ok > 0 {
-                self.showToast("保存了 \(ok) 个，其余失败了")
+                self.showToast("保存了 \(ok)/\(list.count) 个，其余的源地址可能失效了")
             } else {
-                self.showToast("保存失败，检查网络后再试")
+                self.showToast("保存失败：网络或源地址失效，稍后再试")
             }
         }
     }
 
     private func save(_ item: MediaItem) async -> Bool {
         do {
-            let (tmp, _) = try await URLSession.shared.download(from: item.url)
+            var req = URLRequest(url: item.url)
+            for (key, value) in item.headers {
+                req.setValue(value, forHTTPHeaderField: key)
+            }
+            let (tmp, _) = try await URLSession.shared.download(for: req)
             let ext = item.isVideo ? "mp4" : "jpg"
             let dst = FileManager.default.temporaryDirectory
                 .appendingPathComponent(UUID().uuidString + "." + ext)

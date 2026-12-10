@@ -6,6 +6,7 @@ struct MediaItem: Identifiable, Hashable {
     let isVideo: Bool
     var cover: URL? = nil
     var title: String = ""
+    var headers: [String: String] = [:]
 
     static func == (lhs: MediaItem, rhs: MediaItem) -> Bool {
         lhs.url.absoluteString == rhs.url.absoluteString
@@ -25,7 +26,7 @@ enum ExtractError: LocalizedError {
         switch self {
         case .badLink: return "没找到链接，先复制分享链接再进来"
         case .network: return "网络连接失败，检查一下网络再试"
-        case .noMedia: return "这个链接里没解析到视频或图片，换一个试试"
+        case .noMedia: return "这个网址里没找到能下载的视频或图片，换一个链接试试"
         }
     }
 }
@@ -33,6 +34,10 @@ enum ExtractError: LocalizedError {
 final class Extractor {
 
     static let shared = Extractor()
+
+    enum Platform {
+        case douyin, tiktok, xhs, kuaishou, weibo, bilibili, generic
+    }
 
     private let session: URLSession
     private let userAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.2 Mobile/15E148 Safari/604.1"
@@ -52,26 +57,160 @@ final class Extractor {
 
     func extract(from input: String) async throws -> [MediaItem] {
         guard let link = Self.link(in: input) else { throw ExtractError.badLink }
-        let lower = link.lowercased()
+        let platform = Self.platform(of: link)
 
-        if lower.contains("douyin.com") || lower.contains("iesdouyin.com") {
-            return try await douyin(link)
+        // 1. 平台专门解析
+        if let items = try? await run(platform, link), !items.isEmpty {
+            return items
         }
-        if lower.contains("tiktok.com") {
-            return try await thirdParty(link)
+        // 2. 本身就是媒体直链
+        if let items = try? await directMedia(link), !items.isEmpty {
+            return items
         }
-        if lower.contains("xiaohongshu.com") || lower.contains("xhslink.com") {
-            return try await xiaohongshu(link)
+        // 3. 通用网页抓取（任何网站兜底）
+        if let items = try? await scrape(link), !items.isEmpty {
+            return items
         }
-        if lower.contains(".mp4") || lower.contains(".mov") || lower.contains(".m3u8") {
-            guard let u = URL(string: link) else { throw ExtractError.badLink }
+        // 4. 第三方通用解析
+        if let items = try? await thirdParty(link), !items.isEmpty {
+            return items
+        }
+        throw ExtractError.noMedia
+    }
+
+    private func run(_ platform: Platform, _ link: String) async throws -> [MediaItem] {
+        switch platform {
+        case .douyin: return try await douyin(link)
+        case .tiktok: return try await thirdParty(link)
+        case .xhs: return try await xiaohongshu(link)
+        case .kuaishou: return try await kuaishou(link)
+        case .weibo: return try await weibo(link)
+        case .bilibili: return try await bilibili(link)
+        case .generic: return try await generic(link)
+        }
+    }
+
+    static func platform(of link: String) -> Platform {
+        let l = link.lowercased()
+        if l.contains("douyin.com") || l.contains("iesdouyin") { return .douyin }
+        if l.contains("tiktok.com") { return .tiktok }
+        if l.contains("xiaohongshu") || l.contains("xhslink") { return .xhs }
+        if l.contains("kuaishou") || l.contains("chenzhongtech") { return .kuaishou }
+        if l.contains("weibo") { return .weibo }
+        if l.contains("bilibili") || l.contains("b23.tv") { return .bilibili }
+        return .generic
+    }
+
+    // MARK: - 通用
+
+    private func generic(_ link: String) async throws -> [MediaItem] {
+        let final = (try? await finalURL(link)) ?? (URL(string: link) ?? URL(string: "https://example.com")!)
+        if let items = try? await directMedia(final.absoluteString), !items.isEmpty {
+            return items
+        }
+        let items = try await scrape(final.absoluteString)
+        if items.isEmpty { throw ExtractError.noMedia }
+        return items
+    }
+
+    /// 判断链接本身是不是 .mp4 / .jpg 这种直链
+    private func directMedia(_ link: String) async throws -> [MediaItem] {
+        guard let u = URL(string: link) else { return [] }
+
+        let path = u.path.lowercased()
+        if path.hasSuffix(".mp4") || path.hasSuffix(".mov") || path.hasSuffix(".m4v") {
             return [MediaItem(url: u, isVideo: true)]
         }
-        if lower.contains(".jpg") || lower.contains(".jpeg") || lower.contains(".png") || lower.contains(".webp") {
-            guard let u = URL(string: link) else { throw ExtractError.badLink }
+        if path.hasSuffix(".jpg") || path.hasSuffix(".jpeg") || path.hasSuffix(".png") || path.hasSuffix(".webp") || path.hasSuffix(".heic") {
             return [MediaItem(url: u, isVideo: false)]
         }
-        return try await thirdParty(link)
+
+        var req = URLRequest(url: u)
+        req.httpMethod = "HEAD"
+        req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        guard let (_, resp) = try? await session.data(for: req),
+              let http = resp as? HTTPURLResponse,
+              let type = http.value(forHTTPHeaderField: "Content-Type")?.lowercased() else {
+            return []
+        }
+        let real = resp.url ?? u
+        if type.hasPrefix("video") {
+            return [MediaItem(url: real, isVideo: true)]
+        }
+        if type.hasPrefix("image") {
+            return [MediaItem(url: real, isVideo: false)]
+        }
+        return []
+    }
+
+    /// 抓网页，从里面把视频/图片地址捞出来
+    private func scrape(_ link: String) async throws -> [MediaItem] {
+        let html = try await text(link)
+        var videos: [String] = []
+        var images: [String] = []
+        var seen = Set<String>()
+
+        func addVideo(_ raw: String) {
+            let s = Self.unescape(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard s.hasPrefix("http"), !s.contains(".m3u8"), !seen.contains(s) else { return }
+            seen.insert(s)
+            videos.append(s)
+        }
+
+        func addImage(_ raw: String) {
+            let s = Self.unescape(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard s.hasPrefix("http"), !seen.contains(s) else { return }
+            seen.insert(s)
+            images.append(s)
+        }
+
+        // og:video
+        let ogVideoPatterns = [
+            "<meta[^>]+property=[\"']og:video(?::url|:secure_url)?[\"'][^>]+content=[\"']([^\"']+)[\"']",
+            "<meta[^>]+content=[\"']([^\"']+)[\"'][^>]+property=[\"']og:video(?::url|:secure_url)?[\"']"
+        ]
+        for p in ogVideoPatterns {
+            for m in Self.matches(pattern: p, in: html) where m.count > 1 { addVideo(m[1]) }
+        }
+
+        // <video src> / <source src>
+        for m in Self.matches(pattern: "<video[^>]+src=[\"']([^\"']+)[\"']", in: html) where m.count > 1 { addVideo(m[1]) }
+        for m in Self.matches(pattern: "<source[^>]+src=[\"']([^\"']+)[\"']", in: html) where m.count > 1 { addVideo(m[1]) }
+
+        // JSON 里常见字段（只收 mp4）
+        let keys = ["playAddr", "play_url", "playUrl", "video_url", "videoUrl", "masterUrl", "master_url", "hdUrl", "srcNoMark", "photoUrl", "videoSrc", "mp4"]
+        for key in keys {
+            let p = "\"\(key)\"\\s*:\\s*\"(https?:[^\"]+)\""
+            for m in Self.matches(pattern: p, in: html) where m.count > 1 {
+                let s = Self.unescape(m[1])
+                if s.contains(".mp4") || s.contains(".mov") { addVideo(s) }
+            }
+        }
+
+        // 裸的 mp4 地址
+        for m in Self.matches(pattern: "(https?://[^\"'\\\\\\s<>]+\\.mp4[^\"'\\\\\\s<>]*)", in: html) where m.count > 1 {
+            addVideo(m[1])
+        }
+
+        if videos.isEmpty {
+            for m in Self.matches(pattern: "<meta[^>]+property=[\"']og:image[\"'][^>]+content=[\"']([^\"']+)[\"']", in: html) where m.count > 1 {
+                addImage(m[1])
+            }
+            for m in Self.matches(pattern: "<meta[^>]+content=[\"']([^\"']+)[\"'][^>]+property=[\"']og:image[\"']", in: html) where m.count > 1 {
+                addImage(m[1])
+            }
+        }
+
+        var items: [MediaItem] = []
+        for v in videos.prefix(10) {
+            if let u = URL(string: v) { items.append(MediaItem(url: u, isVideo: true)) }
+        }
+        if items.isEmpty {
+            for i in images.prefix(10) {
+                if let u = URL(string: i) { items.append(MediaItem(url: u, isVideo: false)) }
+            }
+        }
+        return items
     }
 
     // MARK: - 抖音
@@ -92,7 +231,10 @@ final class Extractor {
                 if !items.isEmpty { return items }
             }
         }
-        return try await thirdParty(link)
+        if let items = try? await thirdParty(link), !items.isEmpty { return items }
+        let items = try await scrape(link)
+        if items.isEmpty { throw ExtractError.noMedia }
+        return items
     }
 
     static func douyinId(from text: String) -> String? {
@@ -109,8 +251,6 @@ final class Extractor {
         }
         return nil
     }
-
-    // MARK: - 解析 iesdouyin 分享页
 
     static func parseRouterData(_ html: String) -> [MediaItem] {
         guard let block = jsonBlock(after: "_ROUTER_DATA", in: html),
@@ -188,6 +328,7 @@ final class Extractor {
 
         let videoPatterns = [
             "\"masterUrl\"\\s*:\\s*\"(http[^\"]+)\"",
+            "\"master_url\"\\s*:\\s*\"(http[^\"]+)\"",
             "\"url\"\\s*:\\s*\"(http[^\"]+?\\.mp4[^\"]*)\""
         ]
         for p in videoPatterns {
@@ -216,8 +357,105 @@ final class Extractor {
             }
         }
 
+        if items.isEmpty {
+            let fallback = (try? await scrape(link)) ?? []
+            if !fallback.isEmpty { return fallback }
+            throw ExtractError.noMedia
+        }
+        return items
+    }
+
+    // MARK: - 快手
+
+    private func kuaishou(_ link: String) async throws -> [MediaItem] {
+        let final = (try? await finalURL(link)) ?? (URL(string: link) ?? URL(string: "https://example.com")!)
+        let s = final.absoluteString
+
+        if let m = Self.firstMatch(pattern: "/short-video/([0-9A-Za-z_-]+)", in: s), m.count > 1 {
+            let photoId = m[1]
+            if let d = try? await data("https://v.m.chenzhongtech.com/fw/photo/\(photoId)"),
+               let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
+                var items: [MediaItem] = []
+                if let mv = obj["mainMvUrls"] as? [[String: Any]],
+                   let urlStr = mv.first?["url"] as? String,
+                   let u = URL(string: urlStr) {
+                    items.append(MediaItem(url: u, isVideo: true))
+                }
+                if let ext = obj["ext_params"] as? [String: Any],
+                   let atlas = ext["atlas"] as? [String] {
+                    for a in atlas {
+                        if let u = URL(string: a) { items.append(MediaItem(url: u, isVideo: false)) }
+                    }
+                }
+                if !items.isEmpty { return items }
+            }
+        }
+
+        let items = try await scrape(s)
         if items.isEmpty { throw ExtractError.noMedia }
         return items
+    }
+
+    // MARK: - 微博
+
+    private func weibo(_ link: String) async throws -> [MediaItem] {
+        let html = try await text(link)
+        var items: [MediaItem] = []
+        var seen = Set<String>()
+
+        for m in Self.matches(pattern: "\"(?:video_url|stream_url)\"\\s*:\\s*\"([^\"]+)\"", in: html) where m.count > 1 {
+            var s = Self.unescape(m[1]).replacingOccurrences(of: "\\\\", with: "")
+            if s.hasPrefix("//") { s = "https:" + s }
+            guard s.hasPrefix("http"), !seen.contains(s), let u = URL(string: s) else { continue }
+            seen.insert(s)
+            var item = MediaItem(url: u, isVideo: true)
+            item.headers = ["Referer": "https://weibo.com"]
+            items.append(item)
+        }
+
+        if items.isEmpty {
+            let fallback = (try? await scrape(link)) ?? []
+            if !fallback.isEmpty { return fallback }
+            throw ExtractError.noMedia
+        }
+        return items
+    }
+
+    // MARK: - 哔哩哔哩
+
+    private func bilibili(_ link: String) async throws -> [MediaItem] {
+        let final = (try? await finalURL(link)) ?? (URL(string: link) ?? URL(string: "https://www.bilibili.com")!)
+        var bvid: String? = nil
+        if let m = Self.firstMatch(pattern: "BV([0-9A-Za-z]{10})", in: final.absoluteString), m.count > 1 {
+            bvid = "BV" + m[1]
+        }
+        guard let bv = bvid else { throw ExtractError.noMedia }
+
+        guard let d1 = try? await data("https://api.bilibili.com/x/web-interface/view?bvid=\(bv)", referer: "https://www.bilibili.com"),
+              let o1 = try? JSONSerialization.jsonObject(with: d1) as? [String: Any],
+              let dataObj = o1["data"] as? [String: Any],
+              let cid = dataObj["cid"] as? Int else {
+            throw ExtractError.noMedia
+        }
+
+        let title = (dataObj["title"] as? String) ?? ""
+        let pic = (dataObj["pic"] as? String) ?? ""
+
+        guard let d2 = try? await data("https://api.bilibili.com/x/player/playurl?bvid=\(bv)&cid=\(cid)&qn=64&fnval=1&fourk=0", referer: "https://www.bilibili.com"),
+              let o2 = try? JSONSerialization.jsonObject(with: d2) as? [String: Any],
+              let d2data = o2["data"] as? [String: Any],
+              let durl = d2data["durl"] as? [[String: Any]],
+              let first = durl.first,
+              let urlStr = first["url"] as? String,
+              let u = URL(string: urlStr) else {
+            throw ExtractError.noMedia
+        }
+
+        var item = MediaItem(url: u, isVideo: true)
+        item.headers = ["Referer": "https://www.bilibili.com", "User-Agent": userAgent]
+        item.title = title
+        if !pic.isEmpty { item.cover = URL(string: pic) }
+        return [item]
     }
 
     // MARK: - 第三方通用解析（TikTok 等）
@@ -275,10 +513,13 @@ final class Extractor {
         return String(data: d, encoding: .utf8) ?? ""
     }
 
-    private func data(_ link: String) async throws -> Data {
+    private func data(_ link: String, referer: String? = nil) async throws -> Data {
         guard let u = URL(string: link) else { throw ExtractError.badLink }
         var req = URLRequest(url: u)
         req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        if let referer = referer {
+            req.setValue(referer, forHTTPHeaderField: "Referer")
+        }
         do {
             let (d, _) = try await session.data(for: req)
             return d
@@ -367,5 +608,7 @@ final class Extractor {
         s.replacingOccurrences(of: "\\u002F", with: "/")
             .replacingOccurrences(of: "\\/", with: "/")
             .replacingOccurrences(of: "&amp;", with: "&")
+            .replacingOccurrences(of: "\\u003D", with: "=")
+            .replacingOccurrences(of: "\\u0026", with: "&")
     }
 }
