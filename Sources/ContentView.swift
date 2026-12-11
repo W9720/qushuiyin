@@ -4,6 +4,7 @@ import AVFoundation
 import UIKit
 import Photos
 import UniformTypeIdentifiers
+import ImageIO
 
 // MARK: - 主界面
 
@@ -719,16 +720,21 @@ final class ExtractViewModel: ObservableObject {
             }
 
             var ok = 0
+            var liveFail = 0
             for (index, item) in list.enumerated() {
                 self.saveProgress = "保存中 \(index + 1)/\(list.count)"
-                if await self.save(item) { ok += 1 }
+                let result = await self.save(item)
+                if result.ok { ok += 1 }
+                if item.isLive && result.liveDowngraded { liveFail += 1 }
             }
             self.isSaving = false
             self.saveProgress = ""
             self.savedCount = ok
 
-            if ok == list.count {
+            if ok == list.count && liveFail == 0 {
                 self.showToast("已保存 \(ok) 个到相册 ✅")
+            } else if ok == list.count {
+                self.showToast("已保存 \(ok) 个，其中 \(liveFail) 个实况图退化为静图")
             } else if ok > 0 {
                 self.showToast("保存了 \(ok)/\(list.count) 个，其余的源地址可能失效了")
             } else {
@@ -766,7 +772,13 @@ final class ExtractViewModel: ObservableObject {
         return dst
     }
 
-    private func save(_ item: MediaItem) async -> Bool {
+    /// 保存结果：ok 是是否入库成功，liveDowngraded 表示实况组装失败退化成了静图
+    struct SaveOutcome {
+        var ok: Bool
+        var liveDowngraded: Bool = false
+    }
+
+    private func save(_ item: MediaItem) async -> SaveOutcome {
         // 实况图：图和一段 3 秒视频都要落盘，再组装成系统认可的实况图资源对
         if item.isLive, let live = item.pairedVideo {
             let photoPath = await download(item.url, headers: item.headers, isVideo: false)
@@ -775,7 +787,9 @@ final class ExtractViewModel: ObservableObject {
                 if let p = photoPath { try? FileManager.default.removeItem(at: p) }
                 if let v = videoPath { try? FileManager.default.removeItem(at: v) }
             }
-            guard let p = photoPath, let v = videoPath else { return false }
+            guard let p = photoPath, let v = videoPath else {
+                return SaveOutcome(ok: false, liveDowngraded: true)
+            }
 
             // 关键：抖音原图/原视频不带动实况所需的元数据，
             // 必须补齐静图的 MakerNote 与视频的 still-image-time 轨，否则相册只认成静图。
@@ -785,18 +799,45 @@ final class ExtractViewModel: ObservableObject {
                     try? FileManager.default.removeItem(at: pair.video)
                 }
                 if await saveLivePhoto(photo: pair.photo, video: pair.video) {
-                    return true
+                    return SaveOutcome(ok: true)
                 }
             }
             // 组装失败也别整个丢掉，退化成静图存进去，至少拿到画面
-            return await saveAsset(p, isVideo: false)
+            let fallback = await saveAsset(p, isVideo: false)
+            return SaveOutcome(ok: fallback, liveDowngraded: true)
         }
 
         guard let tmp = await download(item.url, headers: item.headers, isVideo: item.isVideo) else {
-            return false
+            return SaveOutcome(ok: false)
         }
         defer { try? FileManager.default.removeItem(at: tmp) }
-        return await saveAsset(tmp, isVideo: item.isVideo)
+
+        // 抖音图床的图是 webp，照片库对 webp 支持不稳（部分系统版本直接丢弃）。
+        // 统一转成 JPEG 再入库，避免「保存成功但相册里没有」。
+        if !item.isVideo, tmp.pathExtension.lowercased() == "webp",
+           let jpg = Self.convertToJPEG(tmp) {
+            defer { try? FileManager.default.removeItem(at: jpg) }
+            return SaveOutcome(ok: await saveAsset(jpg, isVideo: false))
+        }
+        return SaveOutcome(ok: await saveAsset(tmp, isVideo: item.isVideo))
+    }
+
+    /// 任意格式静图转 JPEG（webp/heic/png 都吃）
+    private static func convertToJPEG(_ url: URL) -> URL? {
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let image = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return nil }
+        let dst = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString + ".jpg")
+        try? FileManager.default.removeItem(at: dst)
+        guard let dest = CGImageDestinationCreateWithURL(dst as CFURL, "public.jpeg" as CFString, 1, nil) else {
+            return nil
+        }
+        CGImageDestinationAddImage(dest, image, nil)
+        guard CGImageDestinationFinalize(dest) else {
+            try? FileManager.default.removeItem(at: dst)
+            return nil
+        }
+        return dst
     }
 
     /// 普通图片 / 视频入库

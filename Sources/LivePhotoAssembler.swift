@@ -23,7 +23,7 @@ enum LivePhotoAssembler {
         case exportFailed
     }
 
-    /// 组装实况图资源对，失败返回 nil（调用方走兜底）
+    /// 组装实况图资源对，失败返回 nil
     static func assemble(photoURL: URL, videoURL: URL) async -> (photo: URL, video: URL)? {
         let assetIdentifier = UUID().uuidString
         guard let newPhoto = try? stampPhoto(photoURL, assetIdentifier: assetIdentifier) else {
@@ -38,6 +38,24 @@ enum LivePhotoAssembler {
         }
     }
 
+    /// 只做「能不能组装」的诊断，给 App 内排查用
+    static func diagnose(photoURL: URL, videoURL: URL) async -> String {
+        let id = UUID().uuidString
+        do {
+            let p = try stampPhoto(photoURL, assetIdentifier: id)
+            try? FileManager.default.removeItem(at: p)
+        } catch {
+            return "静图处理失败：\(error)"
+        }
+        do {
+            let v = try await stampVideo(videoURL, assetIdentifier: id)
+            try? FileManager.default.removeItem(at: v)
+        } catch {
+            return "视频处理失败：\(error)"
+        }
+        return "可组装"
+    }
+
     // MARK: - 静图：写入 MakerApple 17 号键
 
     private static func stampPhoto(_ url: URL, assetIdentifier: String) throws -> URL {
@@ -46,11 +64,27 @@ enum LivePhotoAssembler {
             throw AssembleError.imageUnreadable
         }
 
-        var props = (CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any]) ?? [:]
-        var maker = (props[kCGImagePropertyMakerAppleDictionary] as? [String: Any]) ?? [:]
-        // 17 = kFigAppleMakerNote_AssetIdentifier
-        maker["17"] = Data(assetIdentifier.utf8)
-        props[kCGImagePropertyMakerAppleDictionary] = maker
+        // 关键：不能把 WebP 源图的属性整包搬到 JPEG 目标上。
+        // 抖音图床给的是 webp（...tplv-dy-lqen-new:1600:2132:q80.webp），
+        // 原属性里带 {WebP: ...} 等目标格式不认识的键，
+        // 直接 AddImage 会让 CGImageDestinationFinalize 返回 false，
+        // 组装静默失败 -> 退化成普通存图，用户看到的就是「实况无效」。
+        // 所以这里只保留必要的干净属性。
+        var props: [CFString: Any] = [:]
+        if let o = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any] {
+            if let orientation = o[kCGImagePropertyOrientation] {
+                props[kCGImagePropertyOrientation] = orientation
+            }
+            if let dpiW = o[kCGImagePropertyDPIWidth] {
+                props[kCGImagePropertyDPIWidth] = dpiW
+            }
+            if let dpiH = o[kCGImagePropertyDPIHeight] {
+                props[kCGImagePropertyDPIHeight] = dpiH
+            }
+        }
+
+        // 17 = kFigAppleMakerNote_AssetIdentifier，必须是和视频一致的 UUID 字符串
+        props[kCGImagePropertyMakerAppleDictionary] = ["17": assetIdentifier]
 
         let dst = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString + ".jpg")
@@ -60,8 +94,21 @@ enum LivePhotoAssembler {
         }
         CGImageDestinationAddImage(dest, image, props as CFDictionary)
         guard CGImageDestinationFinalize(dest) else {
+            try? FileManager.default.removeItem(at: dst)
             throw AssembleError.imageWriteFailed
         }
+
+        // 回读校验：确认 17 号键真写进去了，否则后面写入相册必然退化成静图，
+        // 提前判掉，让上层知道该报错而不是假装成功。
+        guard let check = CGImageSourceCreateWithURL(dst as CFURL, nil),
+              let back = CGImageSourceCopyPropertiesAtIndex(check, 0, nil) as? [CFString: Any],
+              let maker = back[kCGImagePropertyMakerAppleDictionary] as? [String: Any],
+              let written = maker["17"] as? String,
+              written == assetIdentifier else {
+            try? FileManager.default.removeItem(at: dst)
+            throw AssembleError.imageWriteFailed
+        }
+
         return dst
     }
 

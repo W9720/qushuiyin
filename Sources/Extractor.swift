@@ -315,16 +315,25 @@ final class Extractor: @unchecked Sendable {
         // 以前是「有视频就优先出视频」，导致图集被当成单条视频返回。
         // 这里改成有图先出图。
         if !images.isEmpty {
+            // 实况图兜底：抖音实况图作品的结构是「1 张图 + 1 段 3 秒视频」。
+            // 但 _ROUTER_DATA 这份 JSON 经常把 images[i].video 裁掉，
+            // 只留下顶层那一段 play_addr，导致识别不出实况。
+            // 所以单图 + 有视频 = 按实况处理，这是抖音里唯一成立的组合。
+            let liveFallback: URL? = (images.count == 1 && images[0].live == nil)
+                ? videos.first.flatMap { URL(string: $0) }
+                : nil
+
             for i in images where !seen.contains(i.still) {
                 seen.insert(i.still)
-                if let u = URL(string: i.still) {
-                    var item = MediaItem(url: u, isVideo: false)
-                    // 实况图：同一张图自带一段 3 秒动态视频，配对存进相册才是真实况
-                    if let live = i.live, let lv = URL(string: live) {
-                        item.pairedVideo = lv
-                    }
-                    result.append(item)
+                guard let u = URL(string: i.still) else { continue }
+                var item = MediaItem(url: u, isVideo: false)
+                // 实况图：同一张图自带一段 3 秒动态视频，配对存进相册才是真实况
+                if let live = i.live, let lv = URL(string: live) {
+                    item.pairedVideo = lv
+                } else if let lv = liveFallback {
+                    item.pairedVideo = lv
                 }
+                result.append(item)
             }
             if !result.isEmpty { return result }
         }
@@ -361,14 +370,9 @@ final class Extractor: @unchecked Sendable {
                 if key == "images", let arr = value as? [[String: Any]] {
                     for img in arr {
                         guard let list = img["url_list"] as? [String], let first = list.first else { continue }
-                        // 实况图的动态片就在同一层的 video / video_info 下
-                        var live: String? = nil
-                        if let v = img["video"] as? [String: Any] {
-                            live = playURL(in: v)
-                        }
-                        if live == nil, let vi = img["video_info"] as? [String: Any] {
-                            live = playURL(in: vi)
-                        }
+                        // 实况动态片的位置各版客户端不一致（video / video_info / 甚至无嵌套），
+                        // 所以整棵子树递归找，命中任何非图片后缀的播放地址都算。
+                        let live = findVideoURL(in: img, depth: 0)
                         images.append((still: first, live: live))
                     }
                     continue
@@ -398,6 +402,54 @@ final class Extractor: @unchecked Sendable {
             return first
         }
         return nil
+    }
+
+    /// 在单张图的结构里递归找「动态片」地址。
+    /// 抖音实况图的视频挂在 images[i] 下的不同层级，各版本客户端不一致，
+    /// 所以整棵子树扫一遍：只认明确是视频的字段，或带视频后缀的 URL。
+    static func findVideoURL(in obj: Any, depth: Int) -> String? {
+        guard depth < 8 else { return nil }
+        if let dict = obj as? [String: Any] {
+            // 优先看明确语义的字段
+            for key in ["play_addr", "play_addr_h264", "play_addr_265"] {
+                if let d = dict[key] as? [String: Any],
+                   let list = d["url_list"] as? [String],
+                   let first = list.first, !first.isEmpty {
+                    return first
+                        .replacingOccurrences(of: "playwm", with: "play")
+                        .replacingOccurrences(of: "&watermark=1", with: "")
+                }
+            }
+            // 再看 url_list 里有没有视频后缀的条目
+            if let list = dict["url_list"] as? [String] {
+                for u in list where isVideoLink(u) {
+                    return u
+                        .replacingOccurrences(of: "playwm", with: "play")
+                        .replacingOccurrences(of: "&watermark=1", with: "")
+                }
+            }
+            for (_, value) in dict {
+                if let found = findVideoURL(in: value, depth: depth + 1) { return found }
+            }
+        } else if let arr = obj as? [Any] {
+            for value in arr {
+                if let found = findVideoURL(in: value, depth: depth + 1) { return found }
+            }
+        }
+        return nil
+    }
+
+    /// 判断一条 URL 是不是视频（图集的图是 webp/jpeg/heic，不能当动态片）
+    static func isVideoLink(_ url: String) -> Bool {
+        let lower = url.lowercased()
+        if lower.contains(".mp4") || lower.contains(".mov") || lower.contains(".m3u8") {
+            return true
+        }
+        // 抖音视频站常见标记
+        if lower.contains("/play/") || lower.contains("video/tos") || lower.contains("aweme/v1/play") {
+            return true
+        }
+        return false
     }
 
     // MARK: - 小红书
