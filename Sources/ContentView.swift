@@ -37,6 +37,8 @@ struct ContentView: View {
                 .padding(.top, 28)
                 .padding(.bottom, 48)
             }
+            // iOS 15 没有 scrollDismissesKeyboard，用 window 级手势兜住
+            .dismissKeyboardOnTap()
 
             if !vm.toast.isEmpty {
                 VStack {
@@ -765,7 +767,7 @@ final class ExtractViewModel: ObservableObject {
     }
 
     private func save(_ item: MediaItem) async -> Bool {
-        // 实况图：图和一段 3 秒视频都要落盘，再配对写进相册
+        // 实况图：图和一段 3 秒视频都要落盘，再组装成系统认可的实况图资源对
         if item.isLive, let live = item.pairedVideo {
             let photoPath = await download(item.url, headers: item.headers, isVideo: false)
             let videoPath = await download(live, headers: item.headers, isVideo: true)
@@ -774,7 +776,20 @@ final class ExtractViewModel: ObservableObject {
                 if let v = videoPath { try? FileManager.default.removeItem(at: v) }
             }
             guard let p = photoPath, let v = videoPath else { return false }
-            return await saveLivePhoto(photo: p, video: v)
+
+            // 关键：抖音原图/原视频不带动实况所需的元数据，
+            // 必须补齐静图的 MakerNote 与视频的 still-image-time 轨，否则相册只认成静图。
+            if let pair = await LivePhotoAssembler.assemble(photoURL: p, videoURL: v) {
+                defer {
+                    try? FileManager.default.removeItem(at: pair.photo)
+                    try? FileManager.default.removeItem(at: pair.video)
+                }
+                if await saveLivePhoto(photo: pair.photo, video: pair.video) {
+                    return true
+                }
+            }
+            // 组装失败也别整个丢掉，退化成静图存进去，至少拿到画面
+            return await saveAsset(p, isVideo: false)
         }
 
         guard let tmp = await download(item.url, headers: item.headers, isVideo: item.isVideo) else {
