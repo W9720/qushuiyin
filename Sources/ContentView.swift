@@ -348,21 +348,58 @@ struct ResultCard: View {
         vm.items.filter { !$0.isVideo }.count
     }
 
+    private var liveCount: Int {
+        vm.items.filter { $0.isLive }.count
+    }
+
+    private var allSelected: Bool {
+        !vm.items.isEmpty && vm.selected.count == vm.items.count
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack {
+            HStack(spacing: 8) {
                 Text("② 提取成功")
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundColor(.white.opacity(0.9))
+                if liveCount > 0 {
+                    Text("实况 \(liveCount)")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundColor(Color(red: 0.30, green: 0.85, blue: 0.62))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(Color(red: 0.30, green: 0.85, blue: 0.62).opacity(0.16)))
+                }
                 Spacer()
-                if imageCount > 0 {
-                    Text("共 \(vm.items.count) 张图")
-                        .font(.system(size: 12))
-                        .foregroundColor(.white.opacity(0.5))
-                } else {
-                    Text("共 \(vm.items.count) 个")
-                        .font(.system(size: 12))
-                        .foregroundColor(.white.opacity(0.5))
+                Text(imageCount > 0 && imageCount == vm.items.count
+                     ? "共 \(vm.items.count) 张 · 已选 \(vm.selected.count)"
+                     : "共 \(vm.items.count) 个 · 已选 \(vm.selected.count)")
+                    .font(.system(size: 12))
+                    .foregroundColor(.white.opacity(0.5))
+            }
+
+            // 多张时给「全选 / 全不选」一行，避免 15 张要一张张点
+            if vm.items.count > 1 {
+                HStack(spacing: 10) {
+                    Button(action: { vm.toggleSelectAll() }) {
+                        HStack(spacing: 5) {
+                            Image(systemName: allSelected ? "checkmark.circle.fill" : "circle")
+                                .font(.system(size: 12, weight: .bold))
+                            Text(allSelected ? "全不选" : "全选")
+                                .font(.system(size: 12, weight: .bold))
+                        }
+                        .foregroundColor(allSelected
+                                         ? Color(red: 0.30, green: 0.85, blue: 0.62)
+                                         : .white.opacity(0.75))
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 6)
+                        .background(Capsule().fill(Color.white.opacity(0.10)))
+                    }
+                    .buttonStyle(PlainButtonStyle())
+                    Spacer()
+                    Text("点一下图就能勾选 / 取消")
+                        .font(.system(size: 11))
+                        .foregroundColor(.white.opacity(0.38))
                 }
             }
 
@@ -379,35 +416,30 @@ struct ResultCard: View {
                     .frame(maxWidth: .infinity)
                     .clipped()
                     .clipShape(RoundedRectangle(cornerRadius: 16))
+                    .overlay(alignment: .topLeading) {
+                        if first.isLive {
+                            Text("实况")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(Capsule().fill(Color.black.opacity(0.55)))
+                                .padding(8)
+                        }
+                    }
             }
 
             if vm.items.count > 1 {
                 LazyVGrid(columns: gridColumns, spacing: 8) {
                     ForEach(vm.items) { item in
-                        if item.isVideo {
-                            ZStack {
-                                Color.white.opacity(0.10)
-                                Image(systemName: "play.circle.fill")
-                                    .font(.system(size: 26))
-                                    .foregroundColor(.white.opacity(0.85))
-                            }
-                            .frame(height: 96)
-                            .clipShape(RoundedRectangle(cornerRadius: 10))
-                        } else {
-                            // 抖音图床校验 Referer，AsyncImage 带不了请求头会 403 显示空白，
-                            // 所以换成自己带 header 的加载器
-                            RemoteImage(url: item.url, headers: item.headers)
-                                .frame(height: 96)
-                                .frame(maxWidth: .infinity)
-                                .clipped()
-                                .clipShape(RoundedRectangle(cornerRadius: 10))
-                        }
+                        cell(item)
+                            .onTapGesture { vm.toggle(item) }
                     }
                 }
             }
 
             // 真的按得动的保存按钮：按下立刻变「保存中」并禁用，避免以为没反应
-            Button(action: { vm.saveAll() }) {
+            Button(action: { vm.saveSelected() }) {
                 HStack(spacing: 8) {
                     if vm.isSaving {
                         ProgressView()
@@ -417,7 +449,9 @@ struct ResultCard: View {
                     } else {
                         Image(systemName: "square.and.arrow.down.fill")
                             .font(.system(size: 13, weight: .bold))
-                        Text(vm.savedCount > 0 ? "再保存一次" : "保存到相册")
+                        Text(vm.selected.isEmpty
+                             ? "请先选图"
+                             : "保存选中的 \(vm.selected.count) 个")
                             .font(.system(size: 15, weight: .bold))
                     }
                 }
@@ -426,13 +460,13 @@ struct ResultCard: View {
                 .frame(height: 48)
                 .background(
                     RoundedRectangle(cornerRadius: 14)
-                        .fill(vm.isSaving
-                              ? Color(red: 0.16, green: 0.45, blue: 0.36)
+                        .fill(vm.isSaving || vm.selected.isEmpty
+                              ? Color.white.opacity(0.12)
                               : Color(red: 0.20, green: 0.62, blue: 0.45))
                 )
             }
             .buttonStyle(PlainButtonStyle())
-            .disabled(vm.isSaving)
+            .disabled(vm.isSaving || vm.selected.isEmpty)
             .simultaneousGesture(TapGesture().onEnded { vm.haptic() })
 
             Button(action: { vm.copyLinks() }) {
@@ -452,6 +486,57 @@ struct ResultCard: View {
         .padding(16)
         .background(RoundedRectangle(cornerRadius: 22).fill(Color.white.opacity(0.07)))
         .overlay(RoundedRectangle(cornerRadius: 22).stroke(Color.white.opacity(0.10), lineWidth: 1))
+    }
+
+    @ViewBuilder
+    private func cell(_ item: MediaItem) -> some View {
+        let picked = vm.selected.contains(item.id)
+        ZStack(alignment: .topTrailing) {
+            if item.isVideo {
+                ZStack {
+                    Color.white.opacity(0.10)
+                    Image(systemName: "play.circle.fill")
+                        .font(.system(size: 26))
+                        .foregroundColor(.white.opacity(0.85))
+                }
+                .frame(height: 96)
+            } else {
+                // 抖音图床校验 Referer，AsyncImage 带不了请求头会 403 显示空白，
+                // 所以换成自己带 header 的加载器
+                RemoteImage(url: item.url, headers: item.headers)
+                    .frame(height: 96)
+                    .frame(maxWidth: .infinity)
+            }
+
+            // 未选中时压一层暗罩，选中态一眼分得清
+            if !picked {
+                Color.black.opacity(0.45)
+                    .frame(height: 96)
+            }
+
+            HStack(spacing: 3) {
+                if item.isLive {
+                    Text("实况")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(Color.black.opacity(0.5)))
+                }
+                Image(systemName: picked ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 15, weight: .bold))
+                    .foregroundColor(picked ? Color(red: 0.30, green: 0.85, blue: 0.62) : .white.opacity(0.85))
+                    .background(Circle().fill(Color.black.opacity(0.35)).frame(width: 17, height: 17))
+            }
+            .padding(5)
+        }
+        .frame(height: 96)
+        .clipped()
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .stroke(picked ? Color(red: 0.30, green: 0.85, blue: 0.62) : .clear, lineWidth: 2)
+        )
     }
 }
 
@@ -519,15 +604,17 @@ final class ExtractViewModel: ObservableObject {
     @Published var saveProgress: String = ""
     @Published var savedCount: Int = 0
     @Published var showPermissionAlert: Bool = false
+    /// 用户勾选的条目。默认全选，用户可以点掉不想存的
+    @Published var selected: Set<UUID> = []
 
     private var toastTask: Task<Void, Never>? = nil
 
     // 一进 App 就先问相册权限，这样点保存不会「第一下没反应」
     func preparePermission() {
         Task {
-            let status = PHPhotoLibrary.authorizationStatus(for: .addOnly)
+            let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
             if status == .notDetermined {
-                _ = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+                _ = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
             }
         }
     }
@@ -555,15 +642,18 @@ final class ExtractViewModel: ObservableObject {
         errorMessage = nil
         items = []
         savedCount = 0
+        selected = []
 
         Task {
             do {
                 let result = try await Extractor.shared.extract(from: input)
                 self.items = result
+                // 默认全选，用户想省事直接点保存即可
+                self.selected = Set(result.map { $0.id })
                 if result.isEmpty {
                     self.errorMessage = ExtractError.noMedia.errorDescription
                 } else {
-                    self.showToast("已提取 \(result.count) 个，点保存到相册")
+                    self.showToast("已提取 \(result.count) 个，可勾选后再保存")
                 }
             } catch {
                 if let e = error as? ExtractError {
@@ -582,18 +672,42 @@ final class ExtractViewModel: ObservableObject {
         }
     }
 
-    func saveAll() {
+    // MARK: 勾选
+
+    func toggle(_ item: MediaItem) {
+        haptic()
+        if selected.contains(item.id) {
+            selected.remove(item.id)
+        } else {
+            selected.insert(item.id)
+        }
+    }
+
+    func toggleSelectAll() {
+        haptic()
+        if selected.count == items.count {
+            selected = []
+        } else {
+            selected = Set(items.map { $0.id })
+        }
+    }
+
+    /// 只保存被勾选的条目
+    func saveSelected() {
         guard !isSaving else { return }
-        let list = items
-        guard !list.isEmpty else { return }
+        let list = items.filter { selected.contains($0.id) }
+        guard !list.isEmpty else {
+            showToast("先勾选要保存的图片或视频")
+            return
+        }
 
         isSaving = true
         saveProgress = "准备中…"
         haptic()
         Task {
-            var status = PHPhotoLibrary.authorizationStatus(for: .addOnly)
+            var status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
             if status == .notDetermined {
-                status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+                status = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
             }
             guard status == .authorized || status == .limited else {
                 self.isSaving = false
@@ -612,7 +726,7 @@ final class ExtractViewModel: ObservableObject {
             self.savedCount = ok
 
             if ok == list.count {
-                self.showToast("已全部保存到相册 ✅")
+                self.showToast("已保存 \(ok) 个到相册 ✅")
             } else if ok > 0 {
                 self.showToast("保存了 \(ok)/\(list.count) 个，其余的源地址可能失效了")
             } else {
@@ -621,53 +735,85 @@ final class ExtractViewModel: ObservableObject {
         }
     }
 
-    private func save(_ item: MediaItem) async -> Bool {
-        do {
-            var req = URLRequest(url: item.url)
-            for (key, value) in item.headers {
-                req.setValue(value, forHTTPHeaderField: key)
-            }
-            let (tmp, _) = try await URLSession.shared.download(for: req)
-            let ext = Self.fileExtension(for: tmp, isVideo: item.isVideo)
-            let dst = FileManager.default.temporaryDirectory
-                .appendingPathComponent(UUID().uuidString + "." + ext)
-            try? FileManager.default.removeItem(at: dst)
-            // 跨卷 / 沙盒沙箱场景下 move 可能失败，退回拷贝，避免抛错中断保存
-            do {
-                try FileManager.default.moveItem(at: tmp, to: dst)
-            } catch {
-                try FileManager.default.copyItem(at: tmp, to: dst)
-                try? FileManager.default.removeItem(at: tmp)
-            }
-            defer { try? FileManager.default.removeItem(at: dst) }
+    /// 下载到临时文件并给出「按真实文件头嗅探」的扩展名。
+    /// 下载失败返回 nil，外层按失败计数，不抛错中断整批保存。
+    private func download(_ url: URL, headers: [String: String], isVideo: Bool) async -> URL? {
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 60
+        for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+        guard let (tmp, _) = try? await URLSession.shared.download(for: req) else { return nil }
 
-            let target = dst
-            let isVideo = item.isVideo
-            // 走回调版 performChanges（iOS 8+）+ continuation，
-            // 不用 async 版本，彻底规避各档 SDK 可用性标注差异
-            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-                PHPhotoLibrary.shared().performChanges({
-                    // 统一走「文件 URL」入口：不把整张图解码进内存，避免大图 OOM 闪退
-                    if isVideo {
-                        _ = PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: target)
-                    } else if PHAssetChangeRequest.creationRequestForAssetFromImage(atFileURL: target) == nil,
-                              let image = UIImage(contentsOfFile: target.path) {
-                        // 极少数无法识别的格式再兜底走 UIImage
-                        _ = PHAssetChangeRequest.creationRequestForAsset(from: image)
-                    }
-                }, completionHandler: { ok, err in
-                    if let err = err {
-                        cont.resume(throwing: err)
-                    } else if ok {
-                        cont.resume()
-                    } else {
-                        cont.resume(throwing: ExtractError.noMedia)
-                    }
-                })
-            }
-            return true
+        // 先落成无扩展名文件，嗅完再定名，避免扩展名和真实格式不符被相册静默丢弃
+        let raw = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString)
+        try? FileManager.default.removeItem(at: raw)
+        do {
+            try FileManager.default.moveItem(at: tmp, to: raw)
         } catch {
+            guard (try? FileManager.default.copyItem(at: tmp, to: raw)) != nil else { return nil }
+            try? FileManager.default.removeItem(at: tmp)
+        }
+
+        let ext = Self.fileExtension(for: raw, isVideo: isVideo)
+        let dst = raw.appendingPathExtension(ext)
+        try? FileManager.default.removeItem(at: dst)
+        guard (try? FileManager.default.moveItem(at: raw, to: dst)) != nil else {
+            try? FileManager.default.removeItem(at: raw)
+            return nil
+        }
+        return dst
+    }
+
+    private func save(_ item: MediaItem) async -> Bool {
+        // 实况图：图和一段 3 秒视频都要落盘，再配对写进相册
+        if item.isLive, let live = item.pairedVideo {
+            let photoPath = await download(item.url, headers: item.headers, isVideo: false)
+            let videoPath = await download(live, headers: item.headers, isVideo: true)
+            defer {
+                if let p = photoPath { try? FileManager.default.removeItem(at: p) }
+                if let v = videoPath { try? FileManager.default.removeItem(at: v) }
+            }
+            guard let p = photoPath, let v = videoPath else { return false }
+            return await saveLivePhoto(photo: p, video: v)
+        }
+
+        guard let tmp = await download(item.url, headers: item.headers, isVideo: item.isVideo) else {
             return false
+        }
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        return await saveAsset(tmp, isVideo: item.isVideo)
+    }
+
+    /// 普通图片 / 视频入库
+    private func saveAsset(_ file: URL, isVideo: Bool) async -> Bool {
+        await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+            PHPhotoLibrary.shared().performChanges({
+                if isVideo {
+                    _ = PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: file)
+                } else if PHAssetChangeRequest.creationRequestForAssetFromImage(atFileURL: file) == nil,
+                          let image = UIImage(contentsOfFile: file.path) {
+                    // 极少数无法识别的格式再兜底走 UIImage
+                    _ = PHAssetChangeRequest.creationRequestForAsset(from: image)
+                }
+            }, completionHandler: { ok, _ in
+                cont.resume(returning: ok)
+            })
+        }
+    }
+
+    /// 实况图入库：creationRequestForAsset() + 两个 resource，
+    /// 这是系统唯一认的实况图写入方式，只写图片会退化成一帧静止图。
+    private func saveLivePhoto(photo: URL, video: URL) async -> Bool {
+        await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+            PHPhotoLibrary.shared().performChanges({
+                let req = PHAssetCreationRequest.forAsset()
+                let opts = PHAssetResourceCreationOptions()
+                opts.shouldMoveFile = false
+                req.addResource(with: .photo, fileURL: photo, options: opts)
+                req.addResource(with: .pairedVideo, fileURL: video, options: opts)
+            }, completionHandler: { ok, _ in
+                cont.resume(returning: ok)
+            })
         }
     }
 

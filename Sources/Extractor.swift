@@ -7,6 +7,11 @@ struct MediaItem: Identifiable, Hashable {
     var cover: URL? = nil
     var title: String = ""
     var headers: [String: String] = [:]
+    /// 实况图（Live Photo）的动态部分。有值就说明这张图能按实况图存进相册。
+    var pairedVideo: URL? = nil
+
+    /// 是不是实况图
+    var isLive: Bool { !isVideo && pairedVideo != nil }
 
     static func == (lhs: MediaItem, rhs: MediaItem) -> Bool {
         lhs.url.absoluteString == rhs.url.absoluteString
@@ -300,7 +305,7 @@ final class Extractor: @unchecked Sendable {
 
     static func buildItems(from obj: Any) -> [MediaItem] {
         var videos: [String] = []
-        var images: [String] = []
+        var images: [(still: String, live: String?)] = []
         collect(from: obj, videos: &videos, images: &images, depth: 0)
 
         var result: [MediaItem] = []
@@ -310,10 +315,15 @@ final class Extractor: @unchecked Sendable {
         // 以前是「有视频就优先出视频」，导致图集被当成单条视频返回。
         // 这里改成有图先出图。
         if !images.isEmpty {
-            for i in images where !seen.contains(i) {
-                seen.insert(i)
-                if let u = URL(string: i) {
-                    result.append(MediaItem(url: u, isVideo: false))
+            for i in images where !seen.contains(i.still) {
+                seen.insert(i.still)
+                if let u = URL(string: i.still) {
+                    var item = MediaItem(url: u, isVideo: false)
+                    // 实况图：同一张图自带一段 3 秒动态视频，配对存进相册才是真实况
+                    if let live = i.live, let lv = URL(string: live) {
+                        item.pairedVideo = lv
+                    }
+                    result.append(item)
                 }
             }
             if !result.isEmpty { return result }
@@ -328,7 +338,12 @@ final class Extractor: @unchecked Sendable {
         return result
     }
 
-    static func collect(from obj: Any, videos: inout [String], images: inout [String], depth: Int) {
+    static func collect(
+        from obj: Any,
+        videos: inout [String],
+        images: inout [(still: String, live: String?)],
+        depth: Int
+    ) {
         guard depth < 40 else { return }
         if let dict = obj as? [String: Any] {
             for (key, value) in dict {
@@ -345,9 +360,16 @@ final class Extractor: @unchecked Sendable {
                 }
                 if key == "images", let arr = value as? [[String: Any]] {
                     for img in arr {
-                        if let list = img["url_list"] as? [String], let first = list.first {
-                            images.append(first)
+                        guard let list = img["url_list"] as? [String], let first = list.first else { continue }
+                        // 实况图的动态片就在同一层的 video / video_info 下
+                        var live: String? = nil
+                        if let v = img["video"] as? [String: Any] {
+                            live = playURL(in: v)
                         }
+                        if live == nil, let vi = img["video_info"] as? [String: Any] {
+                            live = playURL(in: vi)
+                        }
+                        images.append((still: first, live: live))
                     }
                     continue
                 }
@@ -358,6 +380,24 @@ final class Extractor: @unchecked Sendable {
                 collect(from: value, videos: &videos, images: &images, depth: depth + 1)
             }
         }
+    }
+
+    /// 从 video / video_info 结构里挖出无水印播放地址
+    static func playURL(in dict: [String: Any]) -> String? {
+        for key in ["play_addr", "play_addr_h264", "play_addr_265"] {
+            if let d = dict[key] as? [String: Any],
+               let list = d["url_list"] as? [String],
+               let first = list.first, !first.isEmpty {
+                return first
+                    .replacingOccurrences(of: "playwm", with: "play")
+                    .replacingOccurrences(of: "&watermark=1", with: "")
+            }
+        }
+        if let list = dict["url_list"] as? [String], let first = list.first, !first.isEmpty,
+           first.contains("http") {
+            return first
+        }
+        return nil
     }
 
     // MARK: - 小红书
