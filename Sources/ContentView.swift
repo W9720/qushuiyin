@@ -720,21 +720,28 @@ final class ExtractViewModel: ObservableObject {
             }
 
             var ok = 0
-            var liveFail = 0
+            var downgraded = 0
+            var reasons: [String] = []
             for (index, item) in list.enumerated() {
                 self.saveProgress = "保存中 \(index + 1)/\(list.count)"
                 let result = await self.save(item)
                 if result.ok { ok += 1 }
-                if item.isLive && result.liveDowngraded { liveFail += 1 }
+                if item.isLive && result.liveDowngraded {
+                    downgraded += 1
+                    if !result.reason.isEmpty && !reasons.contains(result.reason) {
+                        reasons.append(result.reason)
+                    }
+                }
             }
             self.isSaving = false
             self.saveProgress = ""
             self.savedCount = ok
 
-            if ok == list.count && liveFail == 0 {
+            if ok == list.count && downgraded == 0 {
                 self.showToast("已保存 \(ok) 个到相册 ✅")
             } else if ok == list.count {
-                self.showToast("已保存 \(ok) 个，其中 \(liveFail) 个实况图退化为静图")
+                let detail = reasons.isEmpty ? "" : "（\(reasons.joined(separator: "、"))）"
+                self.showToast("已保存 \(ok) 个，\(downgraded) 个实况退化为静图\(detail)")
             } else if ok > 0 {
                 self.showToast("保存了 \(ok)/\(list.count) 个，其余的源地址可能失效了")
             } else {
@@ -776,6 +783,7 @@ final class ExtractViewModel: ObservableObject {
     struct SaveOutcome {
         var ok: Bool
         var liveDowngraded: Bool = false
+        var reason: String = ""
     }
 
     private func save(_ item: MediaItem) async -> SaveOutcome {
@@ -793,7 +801,8 @@ final class ExtractViewModel: ObservableObject {
 
             // 关键：抖音原图/原视频不带动实况所需的元数据，
             // 必须补齐静图的 MakerNote 与视频的 still-image-time 轨，否则相册只认成静图。
-            if let pair = await LivePhotoAssembler.assemble(photoURL: p, videoURL: v) {
+            do {
+                let pair = try await LivePhotoAssembler.assemble(photoURL: p, videoURL: v)
                 defer {
                     try? FileManager.default.removeItem(at: pair.photo)
                     try? FileManager.default.removeItem(at: pair.video)
@@ -801,10 +810,14 @@ final class ExtractViewModel: ObservableObject {
                 if await saveLivePhoto(photo: pair.photo, video: pair.video) {
                     return SaveOutcome(ok: true)
                 }
+                // 元数据都对了还是写不进去，说明相册拒绝，退回静图并提示
+                let fallback = await saveAsset(p, isVideo: false)
+                return SaveOutcome(ok: fallback, liveDowngraded: true, reason: "相册拒绝写入实况")
+            } catch {
+                let reason = (error as? LocalizedError)?.errorDescription ?? "组装失败"
+                let fallback = await saveAsset(p, isVideo: false)
+                return SaveOutcome(ok: fallback, liveDowngraded: true, reason: reason)
             }
-            // 组装失败也别整个丢掉，退化成静图存进去，至少拿到画面
-            let fallback = await saveAsset(p, isVideo: false)
-            return SaveOutcome(ok: fallback, liveDowngraded: true)
         }
 
         guard let tmp = await download(item.url, headers: item.headers, isVideo: item.isVideo) else {
