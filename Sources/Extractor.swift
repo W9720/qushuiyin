@@ -230,19 +230,46 @@ final class Extractor: @unchecked Sendable {
         }
 
         if let awemeId = id {
-            if let html = try? await text("https://www.iesdouyin.com/share/video/\(awemeId)/") {
+            // 图文（note / slides）和普通视频用的是不同分享页，
+            // 只打 share/video 会导致图文一个字段都拿不到，所以三个都试。
+            let pages = [
+                "https://www.iesdouyin.com/share/note/\(awemeId)/",
+                "https://www.iesdouyin.com/share/slides/\(awemeId)/",
+                "https://www.iesdouyin.com/share/video/\(awemeId)/"
+            ]
+            var fallback: [MediaItem] = []
+            for page in pages {
+                guard let html = try? await text(page) else { continue }
                 let items = Self.parseRouterData(html)
-                if !items.isEmpty { return items }
+                guard !items.isEmpty else { continue }
+                // 拿到图就立刻返回：图文作品优先出图
+                if items.contains(where: { !$0.isVideo }) {
+                    return douyinHeaders(items)
+                }
+                if fallback.isEmpty { fallback = items }
             }
+            if !fallback.isEmpty { return douyinHeaders(fallback) }
+
             if let data = try? await data("https://www.iesdouyin.com/web/api/v2/aweme/iteminfo/?item_ids=\(awemeId)") {
                 let items = Self.parseItemInfo(data)
-                if !items.isEmpty { return items }
+                if !items.isEmpty { return douyinHeaders(items) }
             }
         }
         if let items = try? await thirdParty(link), !items.isEmpty { return items }
         let items = try await scrape(link)
         if items.isEmpty { throw ExtractError.noMedia }
         return items
+    }
+
+    /// 抖音的图床和视频 CDN 都校验 Referer，不带就会 403，
+    /// 表现就是「解析出来了但保存失败」，所以统一补上。
+    static func douyinHeaders(_ items: [MediaItem]) -> [MediaItem] {
+        items.map { it in
+            var m = it
+            m.headers["Referer"] = "https://www.douyin.com/"
+            m.headers["User-Agent"] = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+            return m
+        }
     }
 
     static func douyinId(from text: String) -> String? {
@@ -278,18 +305,24 @@ final class Extractor: @unchecked Sendable {
 
         var result: [MediaItem] = []
         var seen = Set<String>()
-        for v in videos where !seen.contains(v) {
-            seen.insert(v)
-            if let u = URL(string: v) {
-                result.append(MediaItem(url: u, isVideo: true))
-            }
-        }
-        if result.isEmpty {
+
+        // 关键：图文作品（图集）在抖音里同时带 images 和一个合成视频的 play_addr，
+        // 以前是「有视频就优先出视频」，导致图集被当成单条视频返回。
+        // 这里改成有图先出图。
+        if !images.isEmpty {
             for i in images where !seen.contains(i) {
                 seen.insert(i)
                 if let u = URL(string: i) {
                     result.append(MediaItem(url: u, isVideo: false))
                 }
+            }
+            if !result.isEmpty { return result }
+        }
+
+        for v in videos where !seen.contains(v) {
+            seen.insert(v)
+            if let u = URL(string: v) {
+                result.append(MediaItem(url: u, isVideo: true))
             }
         }
         return result

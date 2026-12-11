@@ -275,11 +275,77 @@ struct InlineVideoView: View {
     }
 }
 
+/// 带请求头的图片加载器。
+/// AsyncImage 无法附加 Referer，抖音/小红书图床会直接 403，
+/// 图集就表现为「解析成功但缩略图全空白」。
+struct RemoteImage: View {
+    let url: URL
+    var headers: [String: String] = [:]
+
+    @State private var image: UIImage? = nil
+    @State private var failed = false
+
+    var body: some View {
+        ZStack {
+            Color.white.opacity(0.10)
+            if let image = image {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+            } else if failed {
+                Image(systemName: "photo")
+                    .font(.system(size: 22))
+                    .foregroundColor(.white.opacity(0.45))
+            } else {
+                ProgressView()
+                    .progressViewStyle(CircularProgressViewStyle(tint: .white.opacity(0.6)))
+            }
+        }
+        .clipped()
+        .task(id: url) { await load() }
+    }
+
+    private func load() async {
+        if let cached = ImageCache.shared.object(forKey: url as NSURL) {
+            image = cached
+            return
+        }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 20
+        for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+        do {
+            let (data, _) = try await URLSession.shared.data(for: req)
+            if let img = UIImage(data: data) {
+                ImageCache.shared.setObject(img, forKey: url as NSURL)
+                image = img
+            } else {
+                failed = true
+            }
+        } catch {
+            failed = true
+        }
+    }
+}
+
+/// 缩略图内存缓存，图集翻来覆去重建时不用重复下载
+final class ImageCache {
+    static let shared: NSCache<NSURL, UIImage> = {
+        let c = NSCache<NSURL, UIImage>()
+        c.countLimit = 120
+        return c
+    }()
+    private init() {}
+}
+
 struct ResultCard: View {
     @ObservedObject var vm: ExtractViewModel
 
     private var gridColumns: [GridItem] {
         [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)]
+    }
+
+    private var imageCount: Int {
+        vm.items.filter { !$0.isVideo }.count
     }
 
     var body: some View {
@@ -289,14 +355,29 @@ struct ResultCard: View {
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundColor(.white.opacity(0.9))
                 Spacer()
-                Text("共 \(vm.items.count) 个")
-                    .font(.system(size: 12))
-                    .foregroundColor(.white.opacity(0.5))
+                if imageCount > 0 {
+                    Text("共 \(vm.items.count) 张图")
+                        .font(.system(size: 12))
+                        .foregroundColor(.white.opacity(0.5))
+                } else {
+                    Text("共 \(vm.items.count) 个")
+                        .font(.system(size: 12))
+                        .foregroundColor(.white.opacity(0.5))
+                }
             }
 
             if let first = vm.items.first, first.isVideo, vm.items.count == 1, first.headers.isEmpty {
                 InlineVideoView(url: first.url)
                     .frame(height: 250)
+                    .clipShape(RoundedRectangle(cornerRadius: 16))
+            }
+
+            // 单张图也要给预览，不然图集只有 1 张时界面上什么都看不到
+            if let first = vm.items.first, !first.isVideo, vm.items.count == 1 {
+                RemoteImage(url: first.url, headers: first.headers)
+                    .frame(height: 250)
+                    .frame(maxWidth: .infinity)
+                    .clipped()
                     .clipShape(RoundedRectangle(cornerRadius: 16))
             }
 
@@ -313,15 +394,13 @@ struct ResultCard: View {
                             .frame(height: 96)
                             .clipShape(RoundedRectangle(cornerRadius: 10))
                         } else {
-                            AsyncImage(url: item.url) { image in
-                                image.resizable().scaledToFill()
-                            } placeholder: {
-                                Color.white.opacity(0.10)
-                            }
-                            .frame(height: 96)
-                            .frame(maxWidth: .infinity)
-                            .clipped()
-                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                            // 抖音图床校验 Referer，AsyncImage 带不了请求头会 403 显示空白，
+                            // 所以换成自己带 header 的加载器
+                            RemoteImage(url: item.url, headers: item.headers)
+                                .frame(height: 96)
+                                .frame(maxWidth: .infinity)
+                                .clipped()
+                                .clipShape(RoundedRectangle(cornerRadius: 10))
                         }
                     }
                 }
