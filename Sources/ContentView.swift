@@ -95,7 +95,7 @@ struct HeaderView: View {
                 Image(systemName: "wand.and.stars")
                     .font(.system(size: 24, weight: .bold))
                     .foregroundColor(.white)
-                Text("一键去水印")
+                Text("喜爱民谣")
                     .font(.system(size: 28, weight: .heavy, design: .rounded))
                     .foregroundColor(.white)
             }
@@ -136,7 +136,7 @@ struct InputCard: View {
 
             ZStack(alignment: .topLeading) {
                 if vm.linkText.isEmpty {
-                    Text("把链接粘到这里，什么网站都行…")
+                    Text("我欲见你 又何惧一两个春秋...")
                         .font(.system(size: 14))
                         .foregroundColor(.white.opacity(0.32))
                         .padding(.horizontal, 13)
@@ -338,16 +338,16 @@ struct ResultCard: View {
 
 struct TipCard: View {
     private let rows: [(String, String)] = [
-        ("checkmark.seal.fill", "什么链接都能试：抖音、快手、TikTok、小红书、B站、微博，其他网站也能抓"),
-        ("checkmark.seal.fill", "视频直链（.mp4）、图片直链可以直接粘"),
-        ("checkmark.seal.fill", "图片帖、图集能一次全部提取"),
+        ("checkmark.seal.fill", "DEV BY@喜爱民谣"),
+        ("checkmark.seal.fill", "欲其善其事必先利其器"),
+        ("checkmark.seal.fill", "玫瑰的爱满街都泛滥 野草的情卑微如尘埃"),
         ("info.circle.fill", "第一次点保存要在弹窗里点「允许访问相册」"),
         ("info.circle.fill", "只保存你自己有权限保存的内容")
     ]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("使用说明")
+            Text("声明")
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundColor(.white.opacity(0.55))
             ForEach(0..<rows.count, id: \.self) { i in
