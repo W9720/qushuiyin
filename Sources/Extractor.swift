@@ -1,4 +1,4 @@
-import Foundation
+﻿import Foundation
 
 struct MediaItem: Identifiable, Hashable {
     let id = UUID()
@@ -244,15 +244,15 @@ final class Extractor: @unchecked Sendable {
                 guard !items.isEmpty else { continue }
                 // 拿到图就立刻返回：图文作品优先出图
                 if items.contains(where: { !$0.isVideo }) {
-                    return douyinHeaders(items)
+                    return Self.douyinHeaders(items)
                 }
                 if fallback.isEmpty { fallback = items }
             }
-            if !fallback.isEmpty { return douyinHeaders(fallback) }
+            if !fallback.isEmpty { return Self.douyinHeaders(fallback) }
 
             if let data = try? await data("https://www.iesdouyin.com/web/api/v2/aweme/iteminfo/?item_ids=\(awemeId)") {
                 let items = Self.parseItemInfo(data)
-                if !items.isEmpty { return douyinHeaders(items) }
+                if !items.isEmpty { return Self.douyinHeaders(items) }
             }
         }
         if let items = try? await thirdParty(link), !items.isEmpty { return items }
