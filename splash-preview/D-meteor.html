@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>方案 D · 星尘流星</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body class="skin-meteor">
+  <div class="shell">
+    <div class="phone">
+      <div id="stage">
+        <canvas id="bgCanvas"></canvas>
+        <div id="cols"></div>
+        <canvas id="fxCanvas"></canvas>
+        <div id="foot"></div>
+      </div>
+    </div>
+  </div>
+  <div class="hint">点击屏幕重播</div>
+
+<script>
+window.VARIANT = {
+  bg: "radial-gradient(90% 70% at 50% 30%, #101426 0%, #080a14 50%, #030407 100%)",
+  textColor: "#f2f5ff",
+  glow: "rgba(190,215,255,0.62)",
+  font: '"Songti SC","Noto Serif SC","SimSun",serif',
+  weight: 400,
+  fontSize: 64,
+  tracking: 10,
+  cols: [
+    { text: "喜爱民谣", x: 27.5, top: 172, delay: 620 },
+    { text: "今生戴花", x: 50, top: 276, delay: 1720 },
+    { text: "世世漂亮", x: 72.5, top: 140, delay: 2820 }
+  ],
+  palette: ["#dfe9ff", "#ffffff", "#9fb6ff", "#c9d6ff"],
+  dustCount: 210,
+  dustSpeed: 0.42,
+  burstCount: 34,
+  burstSpeed: 3.4,
+  trail: 0.30,
+  grain: true,
+  footer: "S T A R D U S T",
+  footerDelay: 4250,
+  charge: true,
+  vignette: 1
+};
+</script>
+<script src="engine.js"></script>
+</body>
+</html>

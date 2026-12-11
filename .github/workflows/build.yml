@@ -56,9 +56,9 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v1.0.${{ github.run_number }}
-          name: 一键去水印 v1.0.${{ github.run_number }}
+          name: 簪花 v1.0.${{ github.run_number }}
           body: |
-            一键去水印 · 自动编译版本
+            簪花 · 自动编译版本
             安装方式：用 Sideloadly / AltStore / ESign 自签安装。
           files: QuShuiYin.ipa
 

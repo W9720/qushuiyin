@@ -31,7 +31,8 @@ enum ExtractError: LocalizedError {
     }
 }
 
-final class Extractor {
+/// 解析器：无状态（session 本身线程安全），显式标 Sendable 以便跨并发域调用
+final class Extractor: @unchecked Sendable {
 
     static let shared = Extractor()
 
@@ -104,13 +105,20 @@ final class Extractor {
     // MARK: - 通用
 
     private func generic(_ link: String) async throws -> [MediaItem] {
-        let final = (try? await finalURL(link)) ?? (URL(string: link) ?? URL(string: "https://example.com")!)
+        let final = (try? await finalURL(link)) ?? Self.fallbackURL(link, base: "https://example.com")
         if let items = try? await directMedia(final.absoluteString), !items.isEmpty {
             return items
         }
         let items = try await scrape(final.absoluteString)
         if items.isEmpty { throw ExtractError.noMedia }
         return items
+    }
+
+    /// 兜底 URL：原串不合法时退回一个确定能构造的地址，避免强制解包
+    static func fallbackURL(_ link: String, base: String) -> URL {
+        if let u = URL(string: link) { return u }
+        if let u = URL(string: base) { return u }
+        return URL(fileURLWithPath: "/")
     }
 
     /// 判断链接本身是不是 .mp4 / .jpg 这种直链
@@ -368,7 +376,7 @@ final class Extractor {
     // MARK: - 快手
 
     private func kuaishou(_ link: String) async throws -> [MediaItem] {
-        let final = (try? await finalURL(link)) ?? (URL(string: link) ?? URL(string: "https://example.com")!)
+        let final = (try? await finalURL(link)) ?? Self.fallbackURL(link, base: "https://example.com")
         let s = final.absoluteString
 
         if let m = Self.firstMatch(pattern: "/short-video/([0-9A-Za-z_-]+)", in: s), m.count > 1 {
@@ -424,7 +432,7 @@ final class Extractor {
     // MARK: - 哔哩哔哩
 
     private func bilibili(_ link: String) async throws -> [MediaItem] {
-        let final = (try? await finalURL(link)) ?? (URL(string: link) ?? URL(string: "https://www.bilibili.com")!)
+        let final = (try? await finalURL(link)) ?? Self.fallbackURL(link, base: "https://www.bilibili.com")
         var bvid: String? = nil
         if let m = Self.firstMatch(pattern: "BV([0-9A-Za-z]{10})", in: final.absoluteString), m.count > 1 {
             bvid = "BV" + m[1]
@@ -532,18 +540,19 @@ final class Extractor {
 
     static func link(in text: String) -> String? {
         guard let m = firstMatch(pattern: "https?://[A-Za-z0-9._~:/?#\\[\\]@!$&'()*+,;=%\\-]+", in: text),
-              m.count > 0 else { return nil }
-        var s = m[0]
+              let head = m.first, !head.isEmpty else { return nil }
+        var s = head
         let tails = ["，", "。", ",", ")", "）", "】", "\"", "'", "》"]
         var changed = true
         while changed {
             changed = false
-            for t in tails where s.hasSuffix(t) {
+            for t in tails where s.hasSuffix(t) && !s.isEmpty {
                 s.removeLast()
                 changed = true
             }
         }
-        return s.isEmpty ? nil : s
+        let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
     }
 
     static func firstMatch(pattern: String, in text: String) -> [String]? {

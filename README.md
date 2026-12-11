@@ -25,11 +25,35 @@
 
 ```
 project.yml                  XcodeGen 工程描述
-Sources/App.swift            入口
+Sources/App.swift            入口（RootView 挂启动动画）
+Sources/SplashView.swift     启动动画：粒子引擎 + 三列竖排逐字展开（4 套皮肤）
 Sources/ContentView.swift    界面 + 交互逻辑
 Sources/Extractor.swift      链接解析（抖音 / TikTok / 小红书 / 直链）
+Sources/Assets.xcassets      图标（AppIcon 全套）+ 启动底色 LaunchBackground
+splash-preview/              启动动画本地预览（index.html 四方案对照）
 .github/workflows/build.yml  GitHub Actions 自动打包
 ```
+
+## 启动动画皮肤
+
+`Sources/SplashView.swift` 顶部一行切换，当前已定为 **B · 霓虹夜航**：
+
+```swift
+static let active: SplashSkin = .neon   // .gold / .neon / .paper / .meteor
+```
+
+四套皮肤差异（对应 `splash-preview/` 的 A / B / C / D）：
+
+| 皮肤 | 字体 | 特效 |
+|---|---|---|
+| `.gold` 金箔墨夜 | 宋体 Bold | 金箔渐变字、暖金浮尘，无拖尾 |
+| `.neon` 霓虹夜航 ★ | 苹方 UltraLight | 冷蓝粒子 + 16pt 拖尾 + 文字呼吸辉光 |
+| `.paper` 宣纸水墨 | 楷体 | 米黄底墨字、极慢稀疏粒子 |
+| `.meteor` 星尘流光 | 宋体 | 高密度星尘 + 22pt 长拖尾 |
+
+三列文案（左 27.5% / 中 50% / 右 72.5%，顶部高度 19% / 32% / 15.5% 刻意错落）：
+`喜爱民谣` → `今生戴花` → `世世漂亮`，依次在第 0.45s / 1.35s / 2.15s 起播，列内逐字 0.105s 递进。
+
 
 ## 支持的链接
 

@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>方案 B · 霓虹夜航</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body class="skin-neon">
+  <div class="shell">
+    <div class="phone">
+      <div id="stage">
+        <canvas id="bgCanvas"></canvas>
+        <div id="cols"></div>
+        <canvas id="fxCanvas"></canvas>
+        <div id="foot"></div>
+      </div>
+    </div>
+  </div>
+  <div class="hint">点击屏幕重播</div>
+
+<script>
+window.VARIANT = {
+  bg: "radial-gradient(120% 90% at 50% 100%, #0b1638 0%, #070a1a 55%, #04050c 100%)",
+  textColor: "#eaf2ff",
+  glow: "rgba(130,170,255,0.70)",
+  font: '-apple-system,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif',
+  weight: 200,
+  fontSize: 60,
+  tracking: 14,
+  cols: [
+    { text: "喜爱民谣", x: 27.5, top: 176, delay: 650 },
+    { text: "今生戴花", x: 50, top: 280, delay: 1750 },
+    { text: "世世漂亮", x: 72.5, top: 142, delay: 2850 }
+  ],
+  palette: ["#9dc4ff", "#ffffff", "#6f8cff", "#b9e0ff"],
+  dustCount: 190,
+  dustSpeed: 0.34,
+  burstCount: 30,
+  burstSpeed: 3.0,
+  trail: 0.26,
+  grain: true,
+  footer: "E V E R B L O O M",
+  footerDelay: 4250,
+  charge: true,
+  vignette: 1
+};
+</script>
+<script src="engine.js"></script>
+</body>
+</html>

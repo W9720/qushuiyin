@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>方案 A · 金箔墨夜</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body class="skin-metal">
+  <div class="shell">
+    <div class="phone">
+      <div id="stage">
+        <canvas id="bgCanvas"></canvas>
+        <div id="cols"></div>
+        <canvas id="fxCanvas"></canvas>
+        <div id="foot"></div>
+      </div>
+    </div>
+  </div>
+  <div class="hint">点击屏幕重播</div>
+
+<script>
+window.VARIANT = {
+  bg: "radial-gradient(100% 72% at 50% 8%, #1c1810 0%, #0d0b08 52%, #050404 100%)",
+  textColor: "#f6ecd4",
+  glow: "rgba(226,190,116,0.62)",
+  font: '"Songti SC","Noto Serif SC","Source Han Serif SC","SimSun",serif',
+  weight: 600,
+  fontSize: 62,
+  tracking: 8,
+  cols: [
+    { text: "喜爱民谣", x: 27.5, top: 170, delay: 700 },
+    { text: "今生戴花", x: 50, top: 272, delay: 1850 },
+    { text: "世世漂亮", x: 72.5, top: 138, delay: 2950 }
+  ],
+  palette: ["#e9cf92", "#fff7e4", "#c9a463", "#8f7a4a"],
+  dustCount: 130,
+  dustSpeed: 0.2,
+  burstCount: 24,
+  burstSpeed: 2.5,
+  trail: 0,
+  grain: true,
+  footer: "Q I N G  D A I  H U A",
+  footerDelay: 4350,
+  charge: true,
+  vignette: 1
+};
+</script>
+<script src="engine.js"></script>
+</body>
+</html>

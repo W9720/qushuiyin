@@ -1,11 +1,16 @@
 import SwiftUI
 import AVKit
+import AVFoundation
 import UIKit
 import Photos
+import UniformTypeIdentifiers
 
 // MARK: - 主界面
 
 struct ContentView: View {
+    /// 启动动画是否结束（由 RootView 注入）。结束前不弹相册授权，避免系统弹窗压在启动动画上。
+    @Environment(\.qsySplashFinished) private var splashFinished
+
     @StateObject private var vm = ExtractViewModel()
 
     var body: some View {
@@ -43,7 +48,10 @@ struct ContentView: View {
             }
         }
         .onAppear {
-            vm.preparePermission()
+            if splashFinished { vm.preparePermission() }
+        }
+        .onChange(of: splashFinished) { finished in
+            if finished { vm.preparePermission() }
         }
         .alert(isPresented: $vm.showPermissionAlert) {
             Alert(
@@ -95,11 +103,11 @@ struct HeaderView: View {
                 Image(systemName: "wand.and.stars")
                     .font(.system(size: 24, weight: .bold))
                     .foregroundColor(.white)
-                Text("喜爱民谣")
+                Text(Brand.displayName)
                     .font(.system(size: 28, weight: .heavy, design: .rounded))
                     .foregroundColor(.white)
             }
-            Text("粘贴链接 · 一键提取无水印视频和图片")
+            Text(Brand.tagline)
                 .font(.system(size: 13))
                 .foregroundColor(.white.opacity(0.62))
         }
@@ -233,6 +241,40 @@ struct MessageCard: View {
 
 // MARK: - 结果
 
+/// 内联播放器：AVPlayer 只建一次（@State 存引用类型会在每次 body 求值时重建实例），
+/// 离开时暂停并清空，避免反复 new AVPlayer 造成的实例泄漏 / 黑屏
+final class PlayerHolder: ObservableObject {
+    let player = AVPlayer()
+}
+
+struct InlineVideoView: View {
+    let url: URL
+
+    @StateObject private var holder = PlayerHolder()
+
+    // 显式构造器：本结构体含 private 存储属性，自动合成的 memberwise init 会降级为 private
+    init(url: URL) {
+        self.url = url
+    }
+
+    private var player: AVPlayer { holder.player }
+
+    var body: some View {
+        VideoPlayer(player: player)
+            .onAppear { load() }
+            .onChange(of: url) { _ in load() }
+            .onDisappear {
+                player.pause()
+                player.replaceCurrentItem(with: nil)
+            }
+    }
+
+    private func load() {
+        player.pause()
+        player.replaceCurrentItem(with: AVPlayerItem(url: url))
+    }
+}
+
 struct ResultCard: View {
     @ObservedObject var vm: ExtractViewModel
 
@@ -253,7 +295,7 @@ struct ResultCard: View {
             }
 
             if let first = vm.items.first, first.isVideo, vm.items.count == 1, first.headers.isEmpty {
-                VideoPlayer(player: AVPlayer(url: first.url))
+                InlineVideoView(url: first.url)
                     .frame(height: 250)
                     .clipShape(RoundedRectangle(cornerRadius: 16))
             }
@@ -507,24 +549,84 @@ final class ExtractViewModel: ObservableObject {
                 req.setValue(value, forHTTPHeaderField: key)
             }
             let (tmp, _) = try await URLSession.shared.download(for: req)
-            let ext = item.isVideo ? "mp4" : "jpg"
+            let ext = Self.fileExtension(for: tmp, isVideo: item.isVideo)
             let dst = FileManager.default.temporaryDirectory
                 .appendingPathComponent(UUID().uuidString + "." + ext)
             try? FileManager.default.removeItem(at: dst)
-            try FileManager.default.moveItem(at: tmp, to: dst)
-
-            try await PHPhotoLibrary.shared().performChanges {
-                if item.isVideo {
-                    PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: dst)
-                } else if let image = UIImage(contentsOfFile: dst.path) {
-                    PHAssetChangeRequest.creationRequestForAsset(from: image)
-                }
+            // 跨卷 / 沙盒沙箱场景下 move 可能失败，退回拷贝，避免抛错中断保存
+            do {
+                try FileManager.default.moveItem(at: tmp, to: dst)
+            } catch {
+                try FileManager.default.copyItem(at: tmp, to: dst)
+                try? FileManager.default.removeItem(at: tmp)
             }
-            try? FileManager.default.removeItem(at: dst)
+            defer { try? FileManager.default.removeItem(at: dst) }
+
+            let target = dst
+            let isVideo = item.isVideo
+            // 走回调版 performChanges（iOS 8+）+ continuation，
+            // 不用 async 版本，彻底规避各档 SDK 可用性标注差异
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                PHPhotoLibrary.shared().performChanges({
+                    // 统一走「文件 URL」入口：不把整张图解码进内存，避免大图 OOM 闪退
+                    if isVideo {
+                        _ = PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: target)
+                    } else if PHAssetChangeRequest.creationRequestForAssetFromImage(atFileURL: target) == nil,
+                              let image = UIImage(contentsOfFile: target.path) {
+                        // 极少数无法识别的格式再兜底走 UIImage
+                        _ = PHAssetChangeRequest.creationRequestForAsset(from: image)
+                    }
+                }, completionHandler: { ok, err in
+                    if let err = err {
+                        cont.resume(throwing: err)
+                    } else if ok {
+                        cont.resume()
+                    } else {
+                        cont.resume(throwing: ExtractError.noMedia)
+                    }
+                })
+            }
             return true
         } catch {
             return false
         }
+    }
+
+    /// 判定落盘扩展名：直接读文件头做嗅探（下载下来的临时文件常常没有扩展名），
+    /// 嗅不出来再按媒体类型兜底。不猜错格式，避免相册导入时静默失败。
+    private static func fileExtension(for url: URL, isVideo: Bool) -> String {
+        if let head = magicBytes(of: url) {
+            if head.count >= 8, head[4] == 0x66, head[5] == 0x74, head[6] == 0x79, head[7] == 0x70 {
+                return "mp4"          // ftyp
+            }
+            if head.count >= 3, head[0] == 0xFF, head[1] == 0xD8, head[2] == 0xFF {
+                return "jpg"          // JPEG SOI
+            }
+            if head.count >= 8, head[0] == 0x89, head[1] == 0x50, head[2] == 0x4E, head[3] == 0x47 {
+                return "png"          // PNG
+            }
+            if head.count >= 2, head[0] == 0x47, head[1] == 0x49 {
+                return "gif"          // GIF
+            }
+            if head.count >= 12, head[0] == 0x52, head[1] == 0x49, head[2] == 0x46, head[3] == 0x46,
+               head[8] == 0x57, head[9] == 0x45, head[10] == 0x42, head[11] == 0x50 {
+                return "webp"         // RIFF....WEBP
+            }
+        }
+        if let type = UTType(filenameExtension: url.pathExtension),
+           type.conforms(to: isVideo ? .movie : .image),
+           let ext = type.preferredFilenameExtension {
+            return ext
+        }
+        return isVideo ? "mp4" : "jpg"
+    }
+
+    /// 读文件前 16 字节
+    private static func magicBytes(of url: URL) -> [UInt8]? {
+        guard let fh = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? fh.close() }
+        guard let d = try? fh.read(upToCount: 16), !d.isEmpty else { return nil }
+        return [UInt8](d)
     }
 
     func copyLinks() {

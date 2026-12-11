@@ -1,0 +1,11 @@
+# 本地预览截图（体积大，不入库）
+splash-preview/shots/
+
+# Xcode / 构建产物
+build/
+*.xcodeproj/xcuserdata/
+*.xcworkspace/xcuserdata/
+DerivedData/
+Payload/
+*.ipa
+.DS_Store
