@@ -1,5 +1,5 @@
 import Foundation
-import AVFoundation
+@preconcurrency import AVFoundation
 import ImageIO
 import CoreMedia
 import UIKit
@@ -69,12 +69,10 @@ enum LivePhotoAssembler {
 
     private static func stampVideo(_ url: URL, assetIdentifier: String) async throws -> URL {
         let asset = AVURLAsset(url: url)
-        guard let srcTrack = asset.tracks(withMediaType: .video).first else {
+        guard !asset.tracks(withMediaType: .video).isEmpty else {
             throw AssembleError.videoNoTrack
         }
-        guard let rawDesc = srcTrack.formatDescriptions.first as? CMFormatDescription else {
-            throw AssembleError.videoNoTrack
-        }
+        let srcTrack = asset.tracks(withMediaType: .video)[0]
 
         let reader = try AVAssetReader(asset: asset)
         let trackOutput = AVAssetReaderTrackOutput(track: srcTrack, outputSettings: nil)
@@ -88,8 +86,10 @@ enum LivePhotoAssembler {
 
         let writer = try AVAssetWriter(outputURL: dst, fileType: .mov)
 
-        // 视频轨原样直通，不重编码，画质不损、速度快
-        let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: nil, sourceFormatHint: rawDesc)
+        // 视频轨原样直通（outputSettings 传 nil），格式由首个样本自动推断。
+        // 不传 sourceFormatHint 是有意为之：从 formatDescriptions 取 CFFormatDescription
+        // 在 Xcode 16.4 下会触发「conditional downcast to CoreFoundation type」硬错误。
+        let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: nil)
         videoInput.expectsMediaDataInRealTime = false
         guard writer.canAdd(videoInput) else { throw AssembleError.writerRejected }
         writer.add(videoInput)
