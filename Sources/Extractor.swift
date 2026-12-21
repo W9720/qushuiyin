@@ -235,6 +235,20 @@ final class Extractor: @unchecked Sendable {
         }
 
         if let awemeId = id {
+            // ① APP feed 接口优先：这是唯一会下发图集实况动态片（images[i].video）的接口。
+            // 分享页 _ROUTER_DATA 对图文作品把这块裁掉了，images[i] 只剩 uri/url_list/宽高，
+            // 所以分享页永远取不到实况。实测该接口不需要签名、不需要 cookie，iPhone UA 直连即可。
+            for aid in ["6383", "1128"] {
+                for host in ["https://api5-normal-c-hl.amemv.com", "https://aweme.snssdk.com"] {
+                    guard let feed = try? await data("\(host)/aweme/v1/feed/?aweme_id=\(awemeId)&aid=\(aid)",
+                                                     referer: "https://www.douyin.com/") else { continue }
+                    let items = Self.parseFeed(feed, awemeId: awemeId)
+                    if items.contains(where: { !$0.isVideo }) {
+                        return Self.douyinHeaders(items)
+                    }
+                }
+            }
+
             // 图文（note / slides）和普通视频用的是不同分享页，
             // 只打 share/video 会导致图文一个字段都拿不到，所以三个都试。
             let pages = [
@@ -303,7 +317,25 @@ final class Extractor: @unchecked Sendable {
         return buildItems(from: obj)
     }
 
-    static func buildItems(from obj: Any) -> [MediaItem] {
+    /// 解析 APP feed 接口的返回。feed 会顺带返回一整屏别的作品，
+    /// 必须先把目标作品单独摘出来，否则会把别人的视频也捡进来。
+    static func parseFeed(_ data: Data, awemeId: String) -> [MediaItem] {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let list = obj["aweme_list"] as? [[String: Any]], !list.isEmpty else { return [] }
+        guard let item = list.first(where: { ($0["aweme_id"] as? String) == awemeId }) ?? list.first else {
+            return []
+        }
+        // 实况标记：作品级或图片级 live_photo_type = 1 / clip_type = 5
+        let imageList = (item["images"] as? [[String: Any]]) ?? []
+        let liveHint = (item["live_photo_type"] as? Int) == 1
+            || (item["clip_type"] as? Int) == 5
+            || imageList.contains {
+                ($0["live_photo_type"] as? Int) == 1 || ($0["clip_type"] as? Int) == 5
+            }
+        return buildItems(from: item, liveHint: liveHint)
+    }
+
+    static func buildItems(from obj: Any, liveHint: Bool = false) -> [MediaItem] {
         var videos: [String] = []
         var images: [(still: String, live: String?)] = []
         collect(from: obj, videos: &videos, images: &images, depth: 0)
@@ -315,11 +347,12 @@ final class Extractor: @unchecked Sendable {
         // 以前是「有视频就优先出视频」，导致图集被当成单条视频返回。
         // 这里改成有图先出图。
         if !images.isEmpty {
-            // 实况图兜底：抖音实况图作品的结构是「1 张图 + 1 段 3 秒视频」。
-            // 但 _ROUTER_DATA 这份 JSON 经常把 images[i].video 裁掉，
-            // 只留下顶层那一段 play_addr，导致识别不出实况。
-            // 所以单图 + 有视频 = 按实况处理，这是抖音里唯一成立的组合。
-            let liveFallback: URL? = (images.count == 1 && images[0].live == nil)
+            // 实况图兜底：作品级 live_photo_type / clip_type 已明确标成实况，
+            // 但 images[i].video 被接口裁掉（分享页 _ROUTER_DATA 就是裁的）时，
+            // 才拿顶层那段 play_addr 顶上。
+            // 不能再无条件「单图 + 有视频 = 实况」：图文作品的顶层 play_addr
+            // 往往是配乐片或封面视频，硬配只会产出一个假的实况，保存时被判成静图。
+            let liveFallback: URL? = (liveHint && images.count == 1 && images[0].live == nil)
                 ? videos.first.flatMap { URL(string: $0) }
                 : nil
 
@@ -369,11 +402,17 @@ final class Extractor: @unchecked Sendable {
                 }
                 if key == "images", let arr = value as? [[String: Any]] {
                     for img in arr {
-                        guard let list = img["url_list"] as? [String], let first = list.first else { continue }
+                        guard let list = img["url_list"] as? [String], !list.isEmpty else { continue }
+                        // 一条图通常给 webp / jpeg 多档。优先取 jpeg 或 heic：
+                        // 静图要重编码进苹果相册，webp 多一道解码，失败面更大。
+                        let still = list.first {
+                            let l = $0.lowercased()
+                            return l.contains("heic") || l.contains("jpeg") || l.contains(".jpg")
+                        } ?? list[0]
                         // 实况动态片的位置各版客户端不一致（video / video_info / 甚至无嵌套），
                         // 所以整棵子树递归找，命中任何非图片后缀的播放地址都算。
                         let live = findVideoURL(in: img, depth: 0)
-                        images.append((still: first, live: live))
+                        images.append((still: still, live: live))
                     }
                     continue
                 }
@@ -426,6 +465,13 @@ final class Extractor: @unchecked Sendable {
                     return u
                         .replacingOccurrences(of: "playwm", with: "play")
                         .replacingOccurrences(of: "&watermark=1", with: "")
+                }
+            }
+            // 再按容器名精确下探：APP feed 接口里动态片固定在 images[i].video.play_addr，
+            // 提前按名字找可以避免先把 interaction_stickers / mask_url_list 之类扫进来
+            for key in ["video", "video_info", "video_play_addr", "video_download_addr"] {
+                if let v = dict[key], let found = findVideoURL(in: v, depth: depth + 1) {
+                    return found
                 }
             }
             for (_, value) in dict {
