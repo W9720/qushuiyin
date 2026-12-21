@@ -193,6 +193,34 @@ enum LivePhotoAssembler {
         return dst
     }
 
+    /// 把任意音频（MP3 / 原声 / …）转成 AAC 的 m4a，只取前 maxSeconds 秒。
+    /// 用系统导出会话，避免自己配 LPCM 采样描述（配错会抛 ObjC 异常，Swift 抓不住）。
+    private static func convertToAAC(_ url: URL, maxSeconds: Double) throws -> URL {
+        let asset = AVURLAsset(url: url)
+        guard !asset.tracks(withMediaType: .audio).isEmpty else { throw AssembleError.exportFailed }
+        let dst = tempURL(ext: "m4a")
+        guard let session = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetAppleM4A) else {
+            throw AssembleError.exportFailed
+        }
+        session.outputURL = dst
+        session.outputFileType = .m4a
+        session.timeRange = CMTimeRange(start: .zero,
+                                        duration: CMTime(seconds: max(maxSeconds, 0.5), preferredTimescale: 600))
+
+        let semaphore = DispatchSemaphore(value: 0)
+        session.exportAsynchronously { semaphore.signal() }
+        if semaphore.wait(timeout: .now() + 60) == .timedOut {
+            session.cancelExport()
+            try? FileManager.default.removeItem(at: dst)
+            throw AssembleError.timeout
+        }
+        guard session.status == .completed else {
+            try? FileManager.default.removeItem(at: dst)
+            throw AssembleError.exportFailed
+        }
+        return dst
+    }
+
     /// 视频轨直通重封装，并加一条 mdta still-image-time 轨 + 文件级 ContentIdentifier
     private static func mux(_ url: URL, assetIdentifier: String, musicURL: URL?) throws -> URL {
         let asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
@@ -248,30 +276,31 @@ enum LivePhotoAssembler {
         }
         writer.add(videoInput)
 
-        // 音轨来源三选一：① 作者配乐（MP3/原声解码成 PCM 再编成 AAC）
+        // 音轨来源三选一：① 作者配乐（先转成 AAC 的 m4a，再直通混入）
         //                ② 原声直通  ③ 都没有就补静音 AAC
+        //
+        // 配乐不直接把 MP3 解码成 PCM 再喂 AAC 编码器：AVAssetReaderTrackOutput 的
+        // 自定义 LPCM 配置一旦不合规会抛 ObjC 异常，Swift catch 不住，表现为直接闪退。
+        // 走「导出成 m4a + 音轨直通」这条路，用的就是原声那条已经验证可行的代码。
+        var musicAAC: URL?
+        if let musicURL = musicURL {
+            musicAAC = try? convertToAAC(musicURL, maxSeconds: clipSeconds)
+        }
+        defer {
+            if let u = musicAAC { try? FileManager.default.removeItem(at: u) }
+        }
+
         var musicReader: AVAssetReader?
         var musicOutput: AVAssetReaderTrackOutput?
-        if let musicURL = musicURL {
-            let musicAsset = AVURLAsset(url: musicURL)
+        if let aac = musicAAC {
+            let musicAsset = AVURLAsset(url: aac)
             if let musicTrack = musicAsset.tracks(withMediaType: .audio).first,
                let r = try? AVAssetReader(asset: musicAsset) {
-                r.timeRange = CMTimeRange(start: .zero,
-                                          duration: CMTime(seconds: clipSeconds, preferredTimescale: 600))
-                let settings: [String: Any] = [
-                    AVFormatIDKey: kAudioFormatLinearPCM,
-                    AVSampleRateKey: 44_100.0,
-                    AVNumberOfChannelsKey: 2,
-                    AVLinearPCMBitDepthKey: 16,
-                    AVLinearPCMIsFloatKey: false,
-                    AVLinearPCMIsBigEndianKey: false,
-                    AVLinearPCMIsNonInterleaved: false
-                ]
-                let out = AVAssetReaderTrackOutput(track: musicTrack, outputSettings: settings)
+                let out = AVAssetReaderTrackOutput(track: musicTrack, outputSettings: nil)
                 out.alwaysCopiesSampleData = false
                 if r.canAdd(out) {
                     r.add(out)
-                    // 配乐读不出来就当场放弃，退回原声直通，而不是产出一条空音轨
+                    // 读不出来就当场放弃，退回原声直通，而不是产出一条空音轨
                     if r.startReading() {
                         musicReader = r
                         musicOutput = out
@@ -281,19 +310,7 @@ enum LivePhotoAssembler {
         }
 
         var audioInput: AVAssetWriterInput?
-        if musicOutput != nil {
-            let input = AVAssetWriterInput(mediaType: .audio, outputSettings: [
-                AVFormatIDKey: kAudioFormatMPEG4AAC,
-                AVNumberOfChannelsKey: 2,
-                AVSampleRateKey: 44_100.0,
-                AVEncoderBitRateKey: 128_000
-            ])
-            input.expectsMediaDataInRealTime = false
-            if writer.canAdd(input) {
-                writer.add(input)
-                audioInput = input
-            }
-        } else if srcAudio != nil {
+        if musicOutput != nil || audioOutput != nil {
             let input = AVAssetWriterInput(mediaType: .audio, outputSettings: nil)
             input.expectsMediaDataInRealTime = false
             if writer.canAdd(input) {
@@ -400,7 +417,7 @@ enum LivePhotoAssembler {
             pump(input: videoInput, output: trackOutput, writer: writer, deadline: deadline, flag: flag)
         }
         if let audioInput = audioInput {
-            // 原声直通或配乐解码，两者互斥
+            // 原声直通 / 配乐（m4a）直通，两者互斥
             let audioSource = audioOutput ?? musicOutput
             if let audioSource = audioSource {
                 group2.enter()
