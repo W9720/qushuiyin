@@ -11,8 +11,8 @@ import UniformTypeIdentifiers
 ///   2. 视频要有 `mdta/com.apple.quicktime.still-image-time` 定时元数据轨
 ///   3. 视频要带 `com.apple.quicktime.content.identifier`，且与静图一致
 ///
-/// 实测抖音下发的实况动态片（`images[i].video`，v11-weba.douyinvod.com，3 秒 / 约 350KB）
-/// 拆开只有 soun + vide 两条轨，udta 里只有 comment 与 encoder —— 上面三项一项都没有，
+/// 实测抖音下发的实况动态片（`images[i].video`，douyinvod.com，2.7 秒 / 约 545KB）
+/// 拆开只有 avc1 + mp4a 两条轨，udta 里只有 comment 与 encoder —— 上面三项一项都没有，
 /// 所以必须本地补齐。
 enum LivePhotoAssembler {
 
@@ -26,6 +26,7 @@ enum LivePhotoAssembler {
         case metadataRailFailed       // still-image-time 轨写入失败
         case muxFailed                // 重封装失败
         case exportFailed             // 归一化转码失败
+        case timeout                  // 处理超时
 
         var errorDescription: String? {
             switch self {
@@ -38,23 +39,40 @@ enum LivePhotoAssembler {
             case .metadataRailFailed: return "视频实况元数据轨写入失败"
             case .muxFailed:          return "视频重封装失败"
             case .exportFailed:       return "视频归一化失败"
+            case .timeout:            return "视频处理超时"
             }
         }
     }
 
     /// PhotoKit 对实况视频时长敏感，超过约 3 秒会拒收
     private static let maxClipSeconds: Double = 3.0
-    /// 重封装看门狗：写入器卡死时主动取消，避免界面永久停在「保存中」
-    private static let muxTimeout: TimeInterval = 60
+    /// 单步看门狗：搬运样本 30 秒、收尾 30 秒，任何一步卡住都会抛错而不是永久挂起
+    private static let transferTimeout: TimeInterval = 30
+    private static let finishTimeout: TimeInterval = 30
 
     /// 组装实况图资源对。失败抛具体原因，调用方负责降级并告知用户。
+    ///
+    /// 整个流程放到后台线程同步执行：内部是采样轮询，跑在主线程上会冻住界面，
+    /// 而这里的 continuation 一定会被 resume（没有依赖 AVFoundation 回调来恢复）。
     static func assemble(photoURL: URL, videoURL: URL) async throws -> (photo: URL, video: URL) {
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<(photo: URL, video: URL), Error>) in
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    cont.resume(returning: try assembleSync(photoURL: photoURL, videoURL: videoURL))
+                } catch {
+                    cont.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    private static func assembleSync(photoURL: URL, videoURL: URL) throws -> (photo: URL, video: URL) {
         let assetIdentifier = UUID().uuidString
 
         // 先做视频，它最容易失败；失败就不用白写图片
-        try Self.assertIsVideo(videoURL)
+        try assertIsVideo(videoURL)
 
-        let newVideo = try await stampVideo(videoURL, assetIdentifier: assetIdentifier)
+        let newVideo = try stampVideo(videoURL, assetIdentifier: assetIdentifier)
         do {
             let newPhoto = try stampPhoto(photoURL, assetIdentifier: assetIdentifier)
             return (photo: newPhoto, video: newVideo)
@@ -123,16 +141,16 @@ enum LivePhotoAssembler {
 
     // MARK: - 视频
 
-    private static func stampVideo(_ url: URL, assetIdentifier: String) async throws -> URL {
+    private static func stampVideo(_ url: URL, assetIdentifier: String) throws -> URL {
         // 先直接重封装；失败再解码重编码成干净 mov 后重封装。
         // 抖音的部分视频是分片 mp4 / 非常规封装，直通会失败。
         do {
-            return try await mux(url, assetIdentifier: assetIdentifier)
+            return try mux(url, assetIdentifier: assetIdentifier)
         } catch let firstError {
-            let normalized = try await normalize(url)
+            guard let normalized = try? normalize(url) else { throw firstError }
             defer { try? FileManager.default.removeItem(at: normalized) }
             do {
-                return try await mux(normalized, assetIdentifier: assetIdentifier)
+                return try mux(normalized, assetIdentifier: assetIdentifier)
             } catch {
                 // 归一化后仍然失败，抛第一次的具体原因，比笼统的 muxFailed 有诊断价值
                 throw firstError
@@ -141,7 +159,7 @@ enum LivePhotoAssembler {
     }
 
     /// 归一化：用导出会话重编码成标准 mov，规避分片/非常规封装的读取问题
-    private static func normalize(_ url: URL) async throws -> URL {
+    private static func normalize(_ url: URL) throws -> URL {
         let asset = AVURLAsset(url: url)
         guard !asset.tracks(withMediaType: .video).isEmpty else {
             throw AssembleError.videoNoTrack
@@ -155,8 +173,12 @@ enum LivePhotoAssembler {
         session.outputFileType = .mov
         session.shouldOptimizeForNetworkUse = false
 
-        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-            session.exportAsynchronously { cont.resume() }
+        let semaphore = DispatchSemaphore(value: 0)
+        session.exportAsynchronously { semaphore.signal() }
+        if semaphore.wait(timeout: .now() + 60) == .timedOut {
+            session.cancelExport()
+            try? FileManager.default.removeItem(at: dst)
+            throw AssembleError.timeout
         }
         guard session.status == .completed else {
             try? FileManager.default.removeItem(at: dst)
@@ -166,7 +188,7 @@ enum LivePhotoAssembler {
     }
 
     /// 视频轨直通重封装，并加一条 mdta still-image-time 轨 + 文件级 ContentIdentifier
-    private static func mux(_ url: URL, assetIdentifier: String) async throws -> URL {
+    private static func mux(_ url: URL, assetIdentifier: String) throws -> URL {
         let asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
         guard let srcTrack = asset.tracks(withMediaType: .video).first else {
             throw AssembleError.videoNoTrack
@@ -192,8 +214,8 @@ enum LivePhotoAssembler {
         reader.add(trackOutput)
 
         var audioOutput: AVAssetReaderTrackOutput?
-        if let srcAudio = srcAudio {
-            let out = AVAssetReaderTrackOutput(track: srcAudio, outputSettings: nil)
+        if let audioTrack = srcAudio {
+            let out = AVAssetReaderTrackOutput(track: audioTrack, outputSettings: nil)
             out.alwaysCopiesSampleData = false
             if reader.canAdd(out) {
                 reader.add(out)
@@ -316,101 +338,48 @@ enum LivePhotoAssembler {
         }
         metaInput.markAsFinished()
 
-        // 看门狗：写入器卡住时主动取消，让下面的轮询立刻退出
-        let watchdog = DispatchWorkItem { writer.cancelWriting() }
-        DispatchQueue.global().asyncAfter(deadline: .now() + muxTimeout, execute: watchdog)
-        defer {
-            watchdog.cancel()
-            reader.cancelReading()
+        // 音视频必须并发喂：AVAssetWriter 要求多条轨按时间轴交错，
+        // 先把整段视频喂完再喂音频，视频输入会一直不 ready，形成死锁。
+        let deadline = Date().addingTimeInterval(transferTimeout)
+        let flag = FailureFlag()
+        let group2 = DispatchGroup()
+
+        group2.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            defer { group2.leave() }
+            pump(input: videoInput, output: trackOutput, writer: writer, deadline: deadline, flag: flag)
         }
-
-        let queue = DispatchQueue(label: "qsy.live.mux")
-
-        // 搬运视频样本
-        do {
-            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-                var finished = false
-                let finish: (Error?) -> Void = { error in
-                    if finished { return }
-                    finished = true
-                    videoInput.markAsFinished()
-                    if let error = error {
-                        cont.resume(throwing: error)
-                    } else {
-                        cont.resume()
-                    }
-                }
-                videoInput.requestMediaDataWhenReady(on: queue) {
-                    while videoInput.isReadyForMoreMediaData {
-                        if writer.status != .writing {
-                            finish(AssembleError.muxFailed)
-                            return
-                        }
-                        guard let buffer = trackOutput.copyNextSampleBuffer() else {
-                            finish(nil)
-                            return
-                        }
-                        if !videoInput.append(buffer) {
-                            finish(AssembleError.muxFailed)
-                            return
-                        }
-                    }
-                }
+        if let audioInput = audioInput, let audioOutput = audioOutput {
+            group2.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                defer { group2.leave() }
+                pump(input: audioInput, output: audioOutput, writer: writer, deadline: deadline, flag: flag)
             }
-
-            // 搬运音轨样本（源有音轨时）
-            if let audioInput = audioInput, let audioOutput = audioOutput {
-                try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-                    var finished = false
-                    let finish: (Error?) -> Void = { error in
-                        if finished { return }
-                        finished = true
-                        audioInput.markAsFinished()
-                        if let error = error {
-                            cont.resume(throwing: error)
-                        } else {
-                            cont.resume()
-                        }
-                    }
-                    audioInput.requestMediaDataWhenReady(on: queue) {
-                        while audioInput.isReadyForMoreMediaData {
-                            if writer.status != .writing {
-                                finish(AssembleError.muxFailed)
-                                return
-                            }
-                            guard let buffer = audioOutput.copyNextSampleBuffer() else {
-                                finish(nil)
-                                return
-                            }
-                            if !audioInput.append(buffer) {
-                                finish(AssembleError.muxFailed)
-                                return
-                            }
-                        }
-                    }
-                }
-            }
-        } catch {
-            writer.cancelWriting()
-            try? FileManager.default.removeItem(at: dst)
-            throw error
         }
-
-        // 源没有音轨：补静音
         if let silentInput = silentInput {
             appendSilence(to: silentInput, seconds: min(clipSeconds, maxClipSeconds))
             silentInput.markAsFinished()
         }
 
-        if reader.status == .failed || writer.status == .failed {
-            writer.cancelWriting()
-            try? FileManager.default.removeItem(at: dst)
-            throw AssembleError.muxFailed
+        if group2.wait(timeout: .now() + transferTimeout + 5) == .timedOut {
+            flag.fail()
         }
 
-        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-            writer.finishWriting { cont.resume() }
+        if flag.isFailed || reader.status == .failed || writer.status == .failed {
+            writer.cancelWriting()
+            reader.cancelReading()
+            try? FileManager.default.removeItem(at: dst)
+            throw reader.status == .failed ? AssembleError.readerFailed : AssembleError.muxFailed
         }
+
+        let semaphore = DispatchSemaphore(value: 0)
+        writer.finishWriting { semaphore.signal() }
+        if semaphore.wait(timeout: .now() + finishTimeout) == .timedOut {
+            writer.cancelWriting()
+            try? FileManager.default.removeItem(at: dst)
+            throw AssembleError.timeout
+        }
+        reader.cancelReading()
 
         guard writer.status == .completed else {
             try? FileManager.default.removeItem(at: dst)
@@ -419,7 +388,49 @@ enum LivePhotoAssembler {
         return dst
     }
 
+    /// 把一条轨的样本搬到写入器。轮询式，带截止时间，不会无限等待。
+    private static func pump(input: AVAssetWriterInput,
+                             output: AVAssetReaderTrackOutput,
+                             writer: AVAssetWriter,
+                             deadline: Date,
+                             flag: FailureFlag) {
+        while let buffer = output.copyNextSampleBuffer() {
+            while !input.isReadyForMoreMediaData {
+                if writer.status != .writing || Date() > deadline {
+                    flag.fail()
+                    writer.cancelWriting()
+                    return
+                }
+                Thread.sleep(forTimeInterval: 0.002)
+            }
+            if !input.append(buffer) {
+                flag.fail()
+                writer.cancelWriting()
+                return
+            }
+        }
+        input.markAsFinished()
+    }
+
     // MARK: - 工具
+
+    /// 跨线程的失败标志
+    private final class FailureFlag {
+        private let lock = NSLock()
+        private var failed = false
+
+        func fail() {
+            lock.lock()
+            failed = true
+            lock.unlock()
+        }
+
+        var isFailed: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return failed
+        }
+    }
 
     private static func tempURL(ext: String) -> URL {
         let dst = FileManager.default.temporaryDirectory
@@ -456,7 +467,7 @@ enum LivePhotoAssembler {
                                                     magicCookie: nil,
                                                     extensions: nil,
                                                     formatDescriptionOut: &formatDesc)
-        guard status == noErr, let formatDesc else { return }
+        guard status == noErr, let formatDesc = formatDesc else { return }
 
         let framesPerChunk = 1024
         let totalFrames = Int(sampleRate * safeSeconds)
@@ -470,15 +481,15 @@ enum LivePhotoAssembler {
             memset(mem, 0, length)
             var blockBuffer: CMBlockBuffer?
             let blockStatus = CMBlockBufferCreateWithMemoryBlock(allocator: kCFAllocatorDefault,
-                                                                 memoryBlock: mem,
-                                                                 blockLength: length,
-                                                                 blockAllocator: kCFAllocatorDefault,
-                                                                 customBlockSource: nil,
-                                                                 offsetToData: 0,
-                                                                 dataLength: length,
-                                                                 flags: 0,
-                                                                 blockBufferOut: &blockBuffer)
-            guard blockStatus == kCMBlockBufferNoErr, let blockBuffer else {
+                                                                memoryBlock: mem,
+                                                                blockLength: length,
+                                                                blockAllocator: kCFAllocatorDefault,
+                                                                customBlockSource: nil,
+                                                                offsetToData: 0,
+                                                                dataLength: length,
+                                                                flags: 0,
+                                                                blockBufferOut: &blockBuffer)
+            guard blockStatus == kCMBlockBufferNoErr, let blockBuffer = blockBuffer else {
                 free(mem)
                 return
             }
@@ -500,9 +511,12 @@ enum LivePhotoAssembler {
                                                     sampleSizeEntryCount: 0,
                                                     sampleSizeArray: nil,
                                                     sampleBufferOut: &sampleBuffer)
-            guard sampleStatus == noErr, let sampleBuffer else { return }
+            guard sampleStatus == noErr, let sampleBuffer = sampleBuffer else { return }
+            var waited = 0
             while !input.isReadyForMoreMediaData {
-                Thread.sleep(forTimeInterval: 0.002)
+                if waited > 2_000 { return }   // 2 秒还不 ready 就放弃，绝不无限挂起
+                Thread.sleep(forTimeInterval: 0.001)
+                waited += 1
             }
             if !input.append(sampleBuffer) { return }
             frame += n
