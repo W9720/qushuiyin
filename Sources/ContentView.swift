@@ -64,13 +64,6 @@ struct ContentView: View {
                 secondaryButton: .cancel(Text("知道了"))
             )
         }
-        .confirmationDialog("实况音轨", isPresented: $vm.showLiveAudioChoice, titleVisibility: .visible) {
-            Button("原生声音") { vm.startSelectedSave(useMusic: false) }
-            Button("作者配乐") { vm.startSelectedSave(useMusic: true) }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text("实况镜头自带的声音，或替换成这条作品发布的配乐")
-        }
     }
 }
 
@@ -614,8 +607,6 @@ final class ExtractViewModel: ObservableObject {
     @Published var saveProgress: String = ""
     @Published var savedCount: Int = 0
     @Published var showPermissionAlert: Bool = false
-    /// 保存实况时让用户选音轨：原生声音 / 作者配乐
-    @Published var showLiveAudioChoice: Bool = false
     /// 用户勾选的条目。默认全选，用户可以点掉不想存的
     @Published var selected: Set<UUID> = []
 
@@ -713,24 +704,6 @@ final class ExtractViewModel: ObservableObject {
             return
         }
 
-        // 选中项里有实况、且平台给了配乐 → 先让用户选音轨，选完再真正开跑
-        if list.contains(where: { $0.isLive && $0.music != nil }) {
-            haptic()
-            showLiveAudioChoice = true
-            return
-        }
-        startSelectedSave(useMusic: false)
-    }
-
-    /// 用户选完音轨后真正开始保存
-    func startSelectedSave(useMusic: Bool) {
-        guard !isSaving else { return }
-        let list = items.filter { selected.contains($0.id) }
-        guard !list.isEmpty else {
-            showToast("先勾选要保存的图片或视频")
-            return
-        }
-
         isSaving = true
         saveProgress = "准备中…"
         haptic()
@@ -751,7 +724,7 @@ final class ExtractViewModel: ObservableObject {
             var reasons: [String] = []
             for (index, item) in list.enumerated() {
                 self.saveProgress = "保存中 \(index + 1)/\(list.count)"
-                let result = await self.save(item, useMusic: useMusic)
+                let result = await self.save(item)
                 if result.ok { ok += 1 }
                 if item.isLive && result.liveDowngraded {
                     downgraded += 1
@@ -813,20 +786,14 @@ final class ExtractViewModel: ObservableObject {
         var reason: String = ""
     }
 
-    private func save(_ item: MediaItem, useMusic: Bool) async -> SaveOutcome {
+    private func save(_ item: MediaItem) async -> SaveOutcome {
         // 实况图：图和一段 3 秒视频都要落盘，再组装成系统认可的实况图资源对
         if item.isLive, let live = item.pairedVideo {
             let photoPath = await download(item.url, headers: item.headers, isVideo: false)
             let videoPath = await download(live, headers: item.headers, isVideo: true)
-            // 选了作者配乐就把它一起下下来；下不到就让组装回退到原声
-            var musicPath: URL?
-            if useMusic, let music = item.music {
-                musicPath = await download(music, headers: item.headers, isVideo: false)
-            }
             defer {
                 if let p = photoPath { try? FileManager.default.removeItem(at: p) }
                 if let v = videoPath { try? FileManager.default.removeItem(at: v) }
-                if let m = musicPath { try? FileManager.default.removeItem(at: m) }
             }
             guard let p = photoPath, let v = videoPath else {
                 return SaveOutcome(ok: false, liveDowngraded: true)
@@ -835,7 +802,7 @@ final class ExtractViewModel: ObservableObject {
             // 关键：抖音原图/原视频不带动实况所需的元数据，
             // 必须补齐静图的 MakerNote 与视频的 still-image-time 轨，否则相册只认成静图。
             do {
-                let pair = try await LivePhotoAssembler.assemble(photoURL: p, videoURL: v, musicURL: musicPath)
+                let pair = try await LivePhotoAssembler.assemble(photoURL: p, videoURL: v)
                 defer {
                     try? FileManager.default.removeItem(at: pair.photo)
                     try? FileManager.default.removeItem(at: pair.video)
@@ -938,9 +905,6 @@ final class ExtractViewModel: ObservableObject {
             if head.count >= 12, head[0] == 0x52, head[1] == 0x49, head[2] == 0x46, head[3] == 0x46,
                head[8] == 0x57, head[9] == 0x45, head[10] == 0x42, head[11] == 0x50 {
                 return "webp"         // RIFF....WEBP
-            }
-            if head.count >= 3, head[0] == 0x49, head[1] == 0x44, head[2] == 0x33 {
-                return "mp3"          // ID3 开头的 MP3（作者配乐）
             }
         }
         if let type = UTType(filenameExtension: url.pathExtension),

@@ -9,8 +9,6 @@ struct MediaItem: Identifiable, Hashable {
     var headers: [String: String] = [:]
     /// 实况图（Live Photo）的动态部分。有值就说明这张图能按实况图存进相册。
     var pairedVideo: URL? = nil
-    /// 作品配乐 / 原声地址。实况保存时可选「用作者配乐替换原声」。
-    var music: URL? = nil
 
     /// 是不是实况图
     var isLive: Bool { !isVideo && pairedVideo != nil }
@@ -334,23 +332,10 @@ final class Extractor: @unchecked Sendable {
             || imageList.contains {
                 ($0["live_photo_type"] as? Int) == 1 || ($0["clip_type"] as? Int) == 5
             }
-        return buildItems(from: item, liveHint: liveHint, music: Self.musicURL(in: item))
+        return buildItems(from: item, liveHint: liveHint)
     }
 
-    /// 作品配乐 / 原声地址（item.music.play_url.url_list）
-    static func musicURL(in item: [String: Any]) -> URL? {
-        guard let music = item["music"] as? [String: Any] else { return nil }
-        for key in ["play_url", "play_url_h264"] {
-            guard let d = music[key] as? [String: Any],
-                  let list = d["url_list"] as? [String],
-                  let first = list.first, !first.isEmpty,
-                  let u = URL(string: first) else { continue }
-            return u
-        }
-        return nil
-    }
-
-    static func buildItems(from obj: Any, liveHint: Bool = false, music: URL? = nil) -> [MediaItem] {
+    static func buildItems(from obj: Any, liveHint: Bool = false) -> [MediaItem] {
         var videos: [String] = []
         var images: [(still: String, live: String?)] = []
         collect(from: obj, videos: &videos, images: &images, depth: 0)
@@ -378,10 +363,8 @@ final class Extractor: @unchecked Sendable {
                 // 实况图：同一张图自带一段 3 秒动态视频，配对存进相册才是真实况
                 if let live = i.live, let lv = URL(string: live) {
                     item.pairedVideo = lv
-                    item.music = music
                 } else if let lv = liveFallback {
                     item.pairedVideo = lv
-                    item.music = music
                 }
                 result.append(item)
             }
