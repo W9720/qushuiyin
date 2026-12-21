@@ -54,11 +54,15 @@ enum LivePhotoAssembler {
     ///
     /// 整个流程放到后台线程同步执行：内部是采样轮询，跑在主线程上会冻住界面，
     /// 而这里的 continuation 一定会被 resume（没有依赖 AVFoundation 回调来恢复）。
-    static func assemble(photoURL: URL, videoURL: URL) async throws -> (photo: URL, video: URL) {
+    static func assemble(photoURL: URL,
+                         videoURL: URL,
+                         musicURL: URL? = nil) async throws -> (photo: URL, video: URL) {
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<(photo: URL, video: URL), Error>) in
             DispatchQueue.global(qos: .userInitiated).async {
                 do {
-                    cont.resume(returning: try assembleSync(photoURL: photoURL, videoURL: videoURL))
+                    cont.resume(returning: try assembleSync(photoURL: photoURL,
+                                                           videoURL: videoURL,
+                                                           musicURL: musicURL))
                 } catch {
                     cont.resume(throwing: error)
                 }
@@ -66,13 +70,15 @@ enum LivePhotoAssembler {
         }
     }
 
-    private static func assembleSync(photoURL: URL, videoURL: URL) throws -> (photo: URL, video: URL) {
+    private static func assembleSync(photoURL: URL,
+                                     videoURL: URL,
+                                     musicURL: URL?) throws -> (photo: URL, video: URL) {
         let assetIdentifier = UUID().uuidString
 
         // 先做视频，它最容易失败；失败就不用白写图片
         try assertIsVideo(videoURL)
 
-        let newVideo = try stampVideo(videoURL, assetIdentifier: assetIdentifier)
+        let newVideo = try stampVideo(videoURL, assetIdentifier: assetIdentifier, musicURL: musicURL)
         do {
             let newPhoto = try stampPhoto(photoURL, assetIdentifier: assetIdentifier)
             return (photo: newPhoto, video: newVideo)
@@ -141,16 +147,16 @@ enum LivePhotoAssembler {
 
     // MARK: - 视频
 
-    private static func stampVideo(_ url: URL, assetIdentifier: String) throws -> URL {
+    private static func stampVideo(_ url: URL, assetIdentifier: String, musicURL: URL?) throws -> URL {
         // 先直接重封装；失败再解码重编码成干净 mov 后重封装。
         // 抖音的部分视频是分片 mp4 / 非常规封装，直通会失败。
         do {
-            return try mux(url, assetIdentifier: assetIdentifier)
+            return try mux(url, assetIdentifier: assetIdentifier, musicURL: musicURL)
         } catch let firstError {
             guard let normalized = try? normalize(url) else { throw firstError }
             defer { try? FileManager.default.removeItem(at: normalized) }
             do {
-                return try mux(normalized, assetIdentifier: assetIdentifier)
+                return try mux(normalized, assetIdentifier: assetIdentifier, musicURL: musicURL)
             } catch {
                 // 归一化后仍然失败，抛第一次的具体原因，比笼统的 muxFailed 有诊断价值
                 throw firstError
@@ -188,7 +194,7 @@ enum LivePhotoAssembler {
     }
 
     /// 视频轨直通重封装，并加一条 mdta still-image-time 轨 + 文件级 ContentIdentifier
-    private static func mux(_ url: URL, assetIdentifier: String) throws -> URL {
+    private static func mux(_ url: URL, assetIdentifier: String, musicURL: URL?) throws -> URL {
         let asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
         guard let srcTrack = asset.tracks(withMediaType: .video).first else {
             throw AssembleError.videoNoTrack
@@ -242,8 +248,52 @@ enum LivePhotoAssembler {
         }
         writer.add(videoInput)
 
+        // 音轨来源三选一：① 作者配乐（MP3/原声解码成 PCM 再编成 AAC）
+        //                ② 原声直通  ③ 都没有就补静音 AAC
+        var musicReader: AVAssetReader?
+        var musicOutput: AVAssetReaderTrackOutput?
+        if let musicURL = musicURL {
+            let musicAsset = AVURLAsset(url: musicURL)
+            if let musicTrack = musicAsset.tracks(withMediaType: .audio).first,
+               let r = try? AVAssetReader(asset: musicAsset) {
+                r.timeRange = CMTimeRange(start: .zero,
+                                          duration: CMTime(seconds: clipSeconds, preferredTimescale: 600))
+                let settings: [String: Any] = [
+                    AVFormatIDKey: kAudioFormatLinearPCM,
+                    AVSampleRateKey: 44_100.0,
+                    AVNumberOfChannelsKey: 2,
+                    AVLinearPCMBitDepthKey: 16,
+                    AVLinearPCMIsFloatKey: false,
+                    AVLinearPCMIsBigEndianKey: false,
+                    AVLinearPCMIsNonInterleaved: false
+                ]
+                let out = AVAssetReaderTrackOutput(track: musicTrack, outputSettings: settings)
+                out.alwaysCopiesSampleData = false
+                if r.canAdd(out) {
+                    r.add(out)
+                    // 配乐读不出来就当场放弃，退回原声直通，而不是产出一条空音轨
+                    if r.startReading() {
+                        musicReader = r
+                        musicOutput = out
+                    }
+                }
+            }
+        }
+
         var audioInput: AVAssetWriterInput?
-        if srcAudio != nil {
+        if musicOutput != nil {
+            let input = AVAssetWriterInput(mediaType: .audio, outputSettings: [
+                AVFormatIDKey: kAudioFormatMPEG4AAC,
+                AVNumberOfChannelsKey: 2,
+                AVSampleRateKey: 44_100.0,
+                AVEncoderBitRateKey: 128_000
+            ])
+            input.expectsMediaDataInRealTime = false
+            if writer.canAdd(input) {
+                writer.add(input)
+                audioInput = input
+            }
+        } else if srcAudio != nil {
             let input = AVAssetWriterInput(mediaType: .audio, outputSettings: nil)
             input.expectsMediaDataInRealTime = false
             if writer.canAdd(input) {
@@ -349,11 +399,15 @@ enum LivePhotoAssembler {
             defer { group2.leave() }
             pump(input: videoInput, output: trackOutput, writer: writer, deadline: deadline, flag: flag)
         }
-        if let audioInput = audioInput, let audioOutput = audioOutput {
-            group2.enter()
-            DispatchQueue.global(qos: .userInitiated).async {
-                defer { group2.leave() }
-                pump(input: audioInput, output: audioOutput, writer: writer, deadline: deadline, flag: flag)
+        if let audioInput = audioInput {
+            // 原声直通或配乐解码，两者互斥
+            let audioSource = audioOutput ?? musicOutput
+            if let audioSource = audioSource {
+                group2.enter()
+                DispatchQueue.global(qos: .userInitiated).async {
+                    defer { group2.leave() }
+                    pump(input: audioInput, output: audioSource, writer: writer, deadline: deadline, flag: flag)
+                }
             }
         }
         if let silentInput = silentInput {
@@ -368,6 +422,7 @@ enum LivePhotoAssembler {
         if flag.isFailed || reader.status == .failed || writer.status == .failed {
             writer.cancelWriting()
             reader.cancelReading()
+            musicReader?.cancelReading()
             try? FileManager.default.removeItem(at: dst)
             throw reader.status == .failed ? AssembleError.readerFailed : AssembleError.muxFailed
         }
@@ -380,6 +435,7 @@ enum LivePhotoAssembler {
             throw AssembleError.timeout
         }
         reader.cancelReading()
+        musicReader?.cancelReading()
 
         guard writer.status == .completed else {
             try? FileManager.default.removeItem(at: dst)
