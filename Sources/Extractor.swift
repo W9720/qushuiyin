@@ -261,11 +261,22 @@ final class Extractor: @unchecked Sendable {
                 guard let html = try? await text(page) else { continue }
                 let items = Self.parseRouterData(html)
                 guard !items.isEmpty else { continue }
-                // 拿到图就立刻返回：图文作品优先出图
+                // 图文作品优先出图：先留住，实况动态片晚一步再补
                 if items.contains(where: { !$0.isVideo }) {
-                    return Self.douyinHeaders(items)
+                    fallback = items
+                    break
                 }
                 if fallback.isEmpty { fallback = items }
+            }
+
+            // 图集实况的死角：分享页把 images[i].video 裁掉了，feed 又没命中这条作品时，
+            // 未签名的接口一个都取不到动态片（实测 iteminfo 11110、detail 403/空体、
+            // 作者作品列表 0 条）。只能开一个隐藏 WKWebView 打开作品页，让页面自己的 JS
+            // 去算 a_bogus，我们只截获它发出的 aweme/detail 响应体。
+            if !fallback.isEmpty, !fallback.contains(where: { $0.isLive }),
+               let probed = await Self.probeImages(awemeId: awemeId) {
+                let items = Self.buildItems(from: ["images": probed])
+                if items.contains(where: { $0.isLive }) { return Self.douyinHeaders(items) }
             }
             if !fallback.isEmpty { return Self.douyinHeaders(fallback) }
 
@@ -288,6 +299,16 @@ final class Extractor: @unchecked Sendable {
             m.headers["Referer"] = "https://www.douyin.com/"
             m.headers["User-Agent"] = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
             return m
+        }
+    }
+
+    /// 用隐藏 WKWebView 取作品详情里的 images 数组（含实况动态片）。
+    /// 页面加载慢或没等到响应就返回 nil，不影响主流程。
+    static func probeImages(awemeId: String, timeout: TimeInterval = 18) async -> [[String: Any]]? {
+        await withCheckedContinuation { (continuation: CheckedContinuation<[[String: Any]]?, Never>) in
+            DouyinWebProbe.shared.fetchImages(awemeId: awemeId, timeout: timeout) { images in
+                continuation.resume(returning: images.isEmpty ? nil : images)
+            }
         }
     }
 
@@ -322,7 +343,10 @@ final class Extractor: @unchecked Sendable {
     static func parseFeed(_ data: Data, awemeId: String) -> [MediaItem] {
         guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let list = obj["aweme_list"] as? [[String: Any]], !list.isEmpty else { return [] }
-        guard let item = list.first(where: { ($0["aweme_id"] as? String) == awemeId }) ?? list.first else {
+        // 必须精确命中目标作品：feed 返回的是一屏推荐流，目标作品不一定在列。
+        // 曾经这里用 `?? list.first` 兜底，结果 feed 没命中时会拿别人的作品冒充，
+        // 既可能给出错误内容，也会让实况判定跟着错。
+        guard let item = list.first(where: { ($0["aweme_id"] as? String) == awemeId }) else {
             return []
         }
         // 实况标记：作品级或图片级 live_photo_type = 1 / clip_type = 5
