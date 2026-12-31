@@ -405,6 +405,13 @@ final class Extractor: @unchecked Sendable {
             if !result.isEmpty { return result }
         }
 
+        // 视频作品只出一条：collect 会把 play_addr / play_addr_h264 / download_addr
+        // 以及 bit_rate 里每种清晰度的地址全捡出来，一个作品变成好几条，
+        // 预览还容易撞上 HLS 或带水印的地址（放不出来）。这里直接挑唯一一条无水印直链。
+        if let single = primaryVideoURL(from: obj) {
+            return [MediaItem(url: single, isVideo: true)]
+        }
+
         for v in videos where !seen.contains(v) {
             seen.insert(v)
             if let u = URL(string: v) {
@@ -412,6 +419,46 @@ final class Extractor: @unchecked Sendable {
             }
         }
         return result
+    }
+
+    /// 从视频节点里挑唯一一条可播地址：优先无水印 play_addr，其次 h264，最后 download_addr。
+    /// 只认 http(s) 的 mp4 直链，排除 HLS 与带水印地址——前者 AVPlayer 打不开，
+    /// 后者存下来是带水印版本。
+    static func primaryVideoURL(from obj: Any, depth: Int = 0) -> URL? {
+        guard depth < 8 else { return nil }
+        if let dict = obj as? [String: Any] {
+            if let video = dict["video"] as? [String: Any], let url = pickFromVideoNode(video) {
+                return url
+            }
+            for value in dict.values {
+                if let found = primaryVideoURL(from: value, depth: depth + 1) { return found }
+            }
+        } else if let list = obj as? [Any] {
+            for value in list {
+                if let found = primaryVideoURL(from: value, depth: depth + 1) { return found }
+            }
+        }
+        return nil
+    }
+
+    private static func pickFromVideoNode(_ video: [String: Any]) -> URL? {
+        for key in ["play_addr_h264", "play_addr", "download_addr", "play_addr_265"] {
+            guard let node = video[key] as? [String: Any],
+                  let list = node["url_list"] as? [String] else { continue }
+            for raw in list {
+                if let url = cleanVideoURL(raw) { return url }
+            }
+        }
+        return nil
+    }
+
+    private static func cleanVideoURL(_ raw: String) -> URL? {
+        guard raw.hasPrefix("http") else { return nil }
+        let clean = raw
+            .replacingOccurrences(of: "playwm", with: "play")
+            .replacingOccurrences(of: "&watermark=1", with: "")
+        guard !clean.contains(".m3u8"), !clean.contains("watermark=1") else { return nil }
+        return URL(string: clean)
     }
 
     static func collect(
