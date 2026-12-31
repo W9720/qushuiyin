@@ -252,12 +252,14 @@ final class PlayerHolder: ObservableObject {
 
 struct InlineVideoView: View {
     let url: URL
+    var headers: [String: String] = [:]
 
     @StateObject private var holder = PlayerHolder()
 
     // 显式构造器：本结构体含 private 存储属性，自动合成的 memberwise init 会降级为 private
-    init(url: URL) {
+    init(url: URL, headers: [String: String] = [:]) {
         self.url = url
+        self.headers = headers
     }
 
     private var player: AVPlayer { holder.player }
@@ -274,7 +276,15 @@ struct InlineVideoView: View {
 
     private func load() {
         player.pause()
-        player.replaceCurrentItem(with: AVPlayerItem(url: url))
+        // 抖音 CDN 校验 Referer，AVPlayerItem(url:) 发不出自定义头，
+        // 用 AVURLAsset 的 HTTP 头选项带上，否则预览就是一块黑屏。
+        let asset: AVURLAsset
+        if headers.isEmpty {
+            asset = AVURLAsset(url: url)
+        } else {
+            asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
+        }
+        player.replaceCurrentItem(with: AVPlayerItem(asset: asset))
     }
 }
 
@@ -406,8 +416,10 @@ struct ResultCard: View {
                 }
             }
 
-            if let first = vm.items.first, first.isVideo, vm.items.count == 1, first.headers.isEmpty {
-                InlineVideoView(url: first.url)
+            // 原来这里要求 headers.isEmpty 才给预览，但抖音解析结果必然带 Referer 头，
+            // 条件永远不成立，导致「解析成功却看不到播放器」。改成带上请求头直接预览。
+            if let first = vm.items.first, first.isVideo, vm.items.count == 1 {
+                InlineVideoView(url: first.url, headers: first.headers)
                     .frame(height: 250)
                     .clipShape(RoundedRectangle(cornerRadius: 16))
             }

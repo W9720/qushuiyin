@@ -412,13 +412,12 @@ final class Extractor: @unchecked Sendable {
             return [MediaItem(url: single, isVideo: true)]
         }
 
-        for v in videos where !seen.contains(v) {
-            seen.insert(v)
-            if let u = URL(string: v) {
-                result.append(MediaItem(url: u, isVideo: true))
-            }
+        // 兜底也只出一条：一个作品对应一段视频，多条地址只会让预览条件
+        // （只对单条结果展示播放器）失效，界面看起来像「什么都没解析出来」
+        if let v = videos.first, let u = URL(string: v) {
+            return [MediaItem(url: u, isVideo: true)]
         }
-        return result
+        return []
     }
 
     /// 从视频节点里挑唯一一条可播地址：优先无水印 play_addr，其次 h264，最后 download_addr。
