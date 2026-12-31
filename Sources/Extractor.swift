@@ -230,50 +230,60 @@ final class Extractor: @unchecked Sendable {
 
     private func douyin(_ link: String) async throws -> [MediaItem] {
         var id = Self.douyinId(from: link)
+        var resolved = link
         if id == nil, let final = try? await finalURL(link) {
-            id = Self.douyinId(from: final.absoluteString)
+            resolved = final.absoluteString
+            id = Self.douyinId(from: resolved)
         }
 
         if let awemeId = id {
             // ① APP feed 接口优先：这是唯一会下发图集实况动态片（images[i].video）的接口。
-            // 分享页 _ROUTER_DATA 对图文作品把这块裁掉了，images[i] 只剩 uri/url_list/宽高，
-            // 所以分享页永远取不到实况。实测该接口不需要签名、不需要 cookie，iPhone UA 直连即可。
+            // 分享页 _ROUTER_DATA 对图文作品把这块裁掉了，images[i] 只剩 uri/url_list/宽高。
+            // 视频作品命中后立刻返回，不再打分享页、更不进实况探测，保证秒解析。
+            var feedItems: [MediaItem] = []
             for aid in ["6383", "1128"] {
                 for host in ["https://api5-normal-c-hl.amemv.com", "https://aweme.snssdk.com"] {
                     guard let feed = try? await data("\(host)/aweme/v1/feed/?aweme_id=\(awemeId)&aid=\(aid)",
                                                      referer: "https://www.douyin.com/") else { continue }
                     let items = Self.parseFeed(feed, awemeId: awemeId)
-                    if items.contains(where: { !$0.isVideo }) {
-                        return Self.douyinHeaders(items)
-                    }
+                    guard !items.isEmpty else { continue }
+                    // 视频 / 带实况的图文：数据已经齐了，直接返回
+                    if items.contains(where: { $0.isVideo }) { return Self.douyinHeaders(items) }
+                    if items.contains(where: { $0.isLive }) { return Self.douyinHeaders(items) }
+                    // 只有静态图的图文：留作兜底，再给实况探测一次机会
+                    feedItems = items
+                    break
                 }
+                if !feedItems.isEmpty { break }
             }
 
-            // 图文（note / slides）和普通视频用的是不同分享页，
-            // 只打 share/video 会导致图文一个字段都拿不到，所以三个都试。
-            let pages = [
-                "https://www.iesdouyin.com/share/note/\(awemeId)/",
-                "https://www.iesdouyin.com/share/slides/\(awemeId)/",
-                "https://www.iesdouyin.com/share/video/\(awemeId)/"
-            ]
-            var fallback: [MediaItem] = []
+            // 图文（note / slides）和普通视频用的分享页不同，按短链解析出的真实路径优先，
+            // 尽量一次请求命中，避免串行打三个页面。
+            let order: [String] = resolved.contains("/slides/") ? ["slides", "note", "video"]
+                : (resolved.contains("/note/") ? ["note", "slides", "video"]
+                                               : ["video", "note", "slides"])
+            let pages = order.map { "https://www.iesdouyin.com/share/\($0)/\(awemeId)/" }
+            var fallback: [MediaItem] = feedItems
             for page in pages {
                 guard let html = try? await text(page) else { continue }
                 let items = Self.parseRouterData(html)
                 guard !items.isEmpty else { continue }
-                // 图文作品优先出图：先留住，实况动态片晚一步再补
                 if items.contains(where: { !$0.isVideo }) {
                     fallback = items
                     break
                 }
                 if fallback.isEmpty { fallback = items }
+                // 视频已经拿到就没必要再试别的页面
+                if !fallback.isEmpty { break }
             }
 
             // 图集实况的死角：分享页把 images[i].video 裁掉了，feed 又没命中这条作品时，
             // 未签名的接口一个都取不到动态片（实测 iteminfo 11110、detail 403/空体、
-            // 作者作品列表 0 条）。只能开一个隐藏 WKWebView 打开作品页，让页面自己的 JS
-            // 去算 a_bogus，我们只截获它发出的 aweme/detail 响应体。
-            if !fallback.isEmpty, !fallback.contains(where: { $0.isLive }),
+            // 作者作品列表 0 条）。只对「纯图且没有实况」的图文作品才开探测，
+            // 视频作品绝不进这里，否则每条视频都要白等一次超时。
+            if !fallback.isEmpty,
+               fallback.contains(where: { !$0.isVideo }),
+               !fallback.contains(where: { $0.isLive }),
                let probed = await Self.probeImages(awemeId: awemeId) {
                 let items = Self.buildItems(from: ["images": probed])
                 if items.contains(where: { $0.isLive }) { return Self.douyinHeaders(items) }
@@ -304,7 +314,7 @@ final class Extractor: @unchecked Sendable {
 
     /// 用隐藏 WKWebView 取作品详情里的 images 数组（含实况动态片）。
     /// 页面加载慢或没等到响应就返回 nil，不影响主流程。
-    static func probeImages(awemeId: String, timeout: TimeInterval = 18) async -> [[String: Any]]? {
+    static func probeImages(awemeId: String, timeout: TimeInterval = 12) async -> [[String: Any]]? {
         await withCheckedContinuation { (continuation: CheckedContinuation<[[String: Any]]?, Never>) in
             DouyinWebProbe.shared.fetchImages(awemeId: awemeId, timeout: timeout) { images in
                 continuation.resume(returning: images.isEmpty ? nil : images)

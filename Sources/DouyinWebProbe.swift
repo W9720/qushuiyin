@@ -55,7 +55,7 @@ final class DouyinWebProbe: NSObject, WKScriptMessageHandler {
 
     /// 打开作品页并等待截获，拿不到就返回空数组。completion 保证只调一次。
     func fetchImages(awemeId: String,
-                     timeout: TimeInterval = 18,
+                     timeout: TimeInterval = 12,
                      completion: @escaping ([[String: Any]]) -> Void) {
         DispatchQueue.main.async {
             // 同一时刻只跑一个探测，避免互相覆盖回调
@@ -104,7 +104,13 @@ final class DouyinWebProbe: NSObject, WKScriptMessageHandler {
               let obj = try? JSONSerialization.jsonObject(with: data),
               let images = Self.extractImages(obj) else { return }
 
-        // 只要有一张带 video 就收工；全静态的响应继续等下一份
+        // `aweme_detail` 就是最终答案：有没有动态片都以它为准。
+        // 全静态的图集也能立刻收工，不必等满超时。
+        if text.contains("\"aweme_detail\"") {
+            finish(images)
+            return
+        }
+        // 其他响应只要有一张带 video 就收工；全静态的继续等详情
         if images.contains(where: { ($0["video"] as? [String: Any]) != nil }) {
             finish(images)
         }
