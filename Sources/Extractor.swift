@@ -264,17 +264,17 @@ final class Extractor: @unchecked Sendable {
                                                : ["video", "note", "slides"])
             let pages = order.map { "https://www.iesdouyin.com/share/\($0)/\(awemeId)/" }
             var fallback: [MediaItem] = feedItems
-            for page in pages {
-                guard let html = try? await text(page) else { continue }
-                let items = Self.parseRouterData(html)
-                guard !items.isEmpty else { continue }
-                if items.contains(where: { !$0.isVideo }) {
+            // feed 已经给出图集就不要再打分享页：分享页对图文只给静态封面，
+            // 动态片本来就取不到，多打一次纯属浪费一到两秒。
+            if fallback.isEmpty {
+                for page in pages {
+                    guard let html = try? await text(page) else { continue }
+                    let items = Self.parseRouterData(html)
+                    guard !items.isEmpty else { continue }
+                    // 三个分享页装的是同一个作品，取到第一个非空就够
                     fallback = items
                     break
                 }
-                if fallback.isEmpty { fallback = items }
-                // 视频已经拿到就没必要再试别的页面
-                if !fallback.isEmpty { break }
             }
 
             // 图集实况的死角：分享页把 images[i].video 裁掉了，feed 又没命中这条作品时，
@@ -776,12 +776,19 @@ final class Extractor: @unchecked Sendable {
     private func data(_ link: String, referer: String? = nil) async throws -> Data {
         guard let u = URL(string: link) else { throw ExtractError.badLink }
         var req = URLRequest(url: u)
+        // 解析链路最多串行几个请求，单个挂住不能拖住整体，压到 15 秒
+        req.timeoutInterval = 15
         req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         if let referer = referer {
             req.setValue(referer, forHTTPHeaderField: "Referer")
         }
         do {
-            let (d, _) = try await session.data(for: req)
+            let (d, resp) = try await session.data(for: req)
+            // 403/404 也会带一段 HTML 回来，不校验状态码会把错误页当 JSON 解，
+            // 白白多跑一轮 host/aid 组合
+            if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                throw ExtractError.network
+            }
             return d
         } catch {
             throw ExtractError.network

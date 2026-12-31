@@ -756,7 +756,13 @@ final class ExtractViewModel: ObservableObject {
         var req = URLRequest(url: url)
         req.timeoutInterval = 60
         for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
-        guard let (tmp, _) = try? await URLSession.shared.download(for: req) else { return nil }
+        guard let (tmp, resp) = try? await URLSession.shared.download(for: req) else { return nil }
+        // CDN 失效时会回 403/404 的错误页，不校验状态码就会把一段 HTML
+        // 当成图片/视频存进相册（表现为「保存成功但相册里没有」或存进一张乱码图）
+        if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+            try? FileManager.default.removeItem(at: tmp)
+            return nil
+        }
 
         // 先落成无扩展名文件，嗅完再定名，避免扩展名和真实格式不符被相册静默丢弃
         let raw = FileManager.default.temporaryDirectory
@@ -789,8 +795,11 @@ final class ExtractViewModel: ObservableObject {
     private func save(_ item: MediaItem) async -> SaveOutcome {
         // 实况图：图和一段 3 秒视频都要落盘，再组装成系统认可的实况图资源对
         if item.isLive, let live = item.pairedVideo {
-            let photoPath = await download(item.url, headers: item.headers, isVideo: false)
-            let videoPath = await download(live, headers: item.headers, isVideo: true)
+            // 图和动态片并发下载：实况要落两个文件，串行等于把网络时间翻倍
+            async let photoTask = download(item.url, headers: item.headers, isVideo: false)
+            async let videoTask = download(live, headers: item.headers, isVideo: true)
+            let photoPath = await photoTask
+            let videoPath = await videoTask
             defer {
                 if let p = photoPath { try? FileManager.default.removeItem(at: p) }
                 if let v = videoPath { try? FileManager.default.removeItem(at: v) }
@@ -811,11 +820,11 @@ final class ExtractViewModel: ObservableObject {
                     return SaveOutcome(ok: true)
                 }
                 // 元数据都对了还是写不进去，说明相册拒绝，退回静图并提示
-                let fallback = await saveAsset(p, isVideo: false)
+                let fallback = await saveStillFallback(p)
                 return SaveOutcome(ok: fallback, liveDowngraded: true, reason: "相册拒绝写入实况")
             } catch {
                 let reason = (error as? LocalizedError)?.errorDescription ?? "组装失败"
-                let fallback = await saveAsset(p, isVideo: false)
+                let fallback = await saveStillFallback(p)
                 return SaveOutcome(ok: fallback, liveDowngraded: true, reason: reason)
             }
         }
@@ -851,6 +860,16 @@ final class ExtractViewModel: ObservableObject {
             return nil
         }
         return dst
+    }
+
+    /// 实况退化时的静图兜底：原图可能是 webp，相册对 webp 支持不稳，
+    /// 直接入库会出现「提示成功但相册没有」，所以先转 JPEG 再存。
+    private func saveStillFallback(_ file: URL) async -> Bool {
+        if file.pathExtension.lowercased() == "webp", let jpg = Self.convertToJPEG(file) {
+            defer { try? FileManager.default.removeItem(at: jpg) }
+            return await saveAsset(jpg, isVideo: false)
+        }
+        return await saveAsset(file, isVideo: false)
     }
 
     /// 普通图片 / 视频入库
@@ -891,6 +910,14 @@ final class ExtractViewModel: ObservableObject {
     private static func fileExtension(for url: URL, isVideo: Bool) -> String {
         if let head = magicBytes(of: url) {
             if head.count >= 8, head[4] == 0x66, head[5] == 0x74, head[6] == 0x79, head[7] == 0x70 {
+                // ftyp 后面四字节是品牌。heic/heix/mif1 这些是 HEIF 静图，
+                // 一律当 mp4 会把它命名成 .mp4，相册按视频解析直接失败。
+                let brand = head.count >= 12
+                    ? (String(bytes: head[8..<12], encoding: .ascii) ?? "").lowercased()
+                    : ""
+                let heif: Set<String> = ["heic", "heix", "heim", "heis", "hevc",
+                                        "hevx", "hevm", "mif1", "msf1", "avif"]
+                if heif.contains(brand) { return "heic" }
                 return "mp4"          // ftyp
             }
             if head.count >= 3, head[0] == 0xFF, head[1] == 0xD8, head[2] == 0xFF {
